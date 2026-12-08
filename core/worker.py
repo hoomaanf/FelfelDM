@@ -267,6 +267,41 @@ class BackendWorker(QThread):
                     mapping[aria2_gid] = download_id
         return mapping
 
+    def _cleanup_orphans(self, gids: List[str]) -> None:
+        """Drop aria2 downloads that our own model does not track.
+
+        These are normally leftovers: a replaced gid after a retry, or a
+        download removed from the list but never from aria2. The dangerous
+        case is a lost or corrupt data.json — aria2 is started with
+        ``--input-file=<session>``, so it re-queues its downloads while our
+        list is empty. Removing them then would destroy downloads the user
+        is still running.
+
+        So cleanup only happens when the persisted state was actually read.
+        Anything else is left alone and reported.
+        """
+        if not gids:
+            return
+
+        if not getattr(self.store, "loaded_from_disk", False):
+            print(
+                f"⚠️ [Worker] aria2 reports {len(gids)} download(s) missing from "
+                "the local list, but data.json did not load — leaving them alone "
+                "(possibly a lost or reset data.json)"
+            )
+            return
+
+        for gid in gids:
+            try:
+                self.aria2.remove(gid)
+                try:
+                    self.aria2._call("aria2.removeDownloadResult", [gid])
+                except Exception as e:
+                    print(f"⚠️ [Worker] removeDownloadResult failed for {gid[:12]}: {e}")
+                print(f"🧹 [Worker] removed untracked aria2 download {gid[:12]}")
+            except Exception as e:
+                print(f"⚠️ [Worker] could not remove untracked download {gid[:12]}: {e}")
+
     def _build_runtime_snapshot(self) -> dict:
         active = self.aria2.tell_active() or []
         waiting = self.aria2.tell_waiting() or []
@@ -289,6 +324,8 @@ class BackendWorker(QThread):
                     if aria2_gid:
                         valid_gids.add(aria2_gid)
 
+        orphans: List[str] = []
+
         for download in all_downloads:
             gid = download.get("gid")
             if not gid or gid in seen_gids:
@@ -298,21 +335,17 @@ class BackendWorker(QThread):
             if gid not in valid_gids:
                 if gid in self._fetching_sizes or gid in self._fetched_sizes:
                     continue
-
-                try:
-                    self.aria2.remove(gid)
-                    try:
-                        self.aria2._call("aria2.removeDownloadResult", [gid])
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+                # Decided after the loop, once we know whether our own state
+                # can be trusted — see _cleanup_orphans().
+                orphans.append(gid)
                 continue
 
             complete_info = self._get_complete_download_info(gid, download)
             if complete_info:
                 complete_info["download_id"] = gid_to_download_id.get(gid)
                 downloads_snapshot.append(complete_info)
+
+        self._cleanup_orphans(orphans)
 
         try:
             video_status = self._get_video_status()

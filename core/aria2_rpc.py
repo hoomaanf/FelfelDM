@@ -8,6 +8,47 @@ from typing import Optional, Dict, Any, List
 import urllib.request
 import urllib.error
 
+# Option keys whose values must never reach the log. `token:` is the RPC
+# secret; the rest are per-download options that can carry credentials
+# (cookies, auth headers, proxy/HTTP user:pass).
+_SECRET_KEYS = (
+    "cookie",
+    "header",
+    "authorization",
+    "proxy-user",
+    "proxy-password",
+    "user",
+    "password",
+)
+
+
+def redact_params(params: List) -> List:
+    """Return a copy of RPC ``params`` safe to print.
+
+    Every call prepends ``token:<secret>``; logging the raw list put the
+    aria2 RPC secret into app.log, which is created with the default umask
+    and therefore readable by other local users. That defeated the reason
+    the secret was moved out of argv in the first place (C44/C56).
+    """
+    redacted = []
+    for value in params:
+        if isinstance(value, str) and value.startswith("token:"):
+            redacted.append("token:***")
+        elif isinstance(value, dict):
+            redacted.append(
+                {
+                    key: (
+                        "***"
+                        if any(part in key.lower() for part in _SECRET_KEYS)
+                        else val
+                    )
+                    for key, val in value.items()
+                }
+            )
+        else:
+            redacted.append(value)
+    return redacted
+
 
 class Aria2RPC:
     def __init__(self, host="http://localhost", port=6800, secret="", config_dir=None):
@@ -144,7 +185,7 @@ class Aria2RPC:
                         # see why addUri / addTorrent / etc. fail.
                         print(
                             f"❌ [aria2 RPC] {method} failed: {error_msg}\n"
-                            f"   params: {params}"
+                            f"   params: {redact_params(params)}"
                         )
                         if "Invalid GID" in error_msg or (
                             "not found" in error_msg.lower()

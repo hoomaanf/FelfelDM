@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import *
 from PyQt6.QtCore import *
 from PyQt6.QtGui import *
 from core.proxy_manager import ProxyType, ProxyConfig
+from core.proxy_tester import start_test
 from utils.helpers import get_icon
 
 
@@ -15,6 +16,8 @@ class ProxyDialog(QDialog):
         self.setModal(True)
 
         self.proxy_config = proxy_config or ProxyConfig()
+        # Reference to the running test, so it cannot be collected mid-request.
+        self._test_worker = None
 
         # Main layout
         lay = QVBoxLayout(self)
@@ -145,62 +148,41 @@ class ProxyDialog(QDialog):
             self.sender().setIcon(get_icon("password-show-off"))
 
     def _test_proxy(self):
-        """Test proxy connection"""
+        """Test the proxy connection without blocking the UI.
+
+        The request runs in a worker thread (core.proxy_tester): calling
+        requests.get() inline froze the whole window for up to the 10 s
+        timeout, and QApplication.processEvents() does not help because the
+        request itself blocks the GUI thread.
+        """
         config = self.get_proxy_config()
 
         if not config.enabled:
-            self.status_label.setText("⏸ Proxy is disabled")
-            self.status_label.setStyleSheet("color: #95a5a6; font-size: 11px;")
+            self._set_status("#95a5a6", "⏸ Proxy is disabled")
             return
 
         if not config.is_valid():
-            self.status_label.setText(
-                "❌ Invalid proxy configuration (check host and port)"
+            self._set_status(
+                "#e74c3c", "❌ Invalid proxy configuration (check host and port)"
             )
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
             return
 
-        try:
-            import requests
+        self._set_status("#f39c12", "⏳ Testing connection to google.com...", busy=True)
+        self._test_worker = start_test(
+            config._build_proxy_url(), self._on_test_result
+        )
 
-            proxy_url = config._build_proxy_url()
-            proxies = {"http": proxy_url, "https": proxy_url}
+    def _on_test_result(self, status: str, message: str):
+        colors = {"ok": "#27ae60", "warn": "#f39c12", "error": "#e74c3c"}
+        icons = {"ok": "✅ ", "warn": "⚠️ ", "error": "❌ "}
+        self._set_status(
+            colors.get(status, "#95a5a6"), f"{icons.get(status, '')}{message}"
+        )
 
-            self.status_label.setText("⏳ Testing connection to google.com...")
-            self.status_label.setStyleSheet("color: #f39c12; font-size: 11px;")
-            QApplication.processEvents()
-
-            # Test with google.com
-            response = requests.get(
-                "https://www.google.com", proxies=proxies, timeout=10, verify=True
-            )
-
-            if response.status_code == 200:
-                self.status_label.setText("✅ Proxy is working! Connection successful.")
-                self.status_label.setStyleSheet("color: #27ae60; font-size: 11px;")
-            else:
-                self.status_label.setText(
-                    f"⚠️ Proxy returned status: {response.status_code}"
-                )
-                self.status_label.setStyleSheet("color: #f39c12; font-size: 11px;")
-
-        except requests.exceptions.Timeout:
-            self.status_label.setText("❌ Connection timeout - proxy is not responding")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except requests.exceptions.ProxyError as e:
-            self.status_label.setText(f"❌ Proxy error: {str(e)[:60]}")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except requests.exceptions.ConnectionError as e:
-            self.status_label.setText(f"❌ Connection failed: {str(e)[:60]}")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except requests.exceptions.SSLError:
-            self.status_label.setText(
-                "❌ SSL error - try using HTTP proxy or disable SSL verification"
-            )
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except Exception as e:
-            self.status_label.setText(f"❌ Error: {str(e)[:60]}")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
+    def _set_status(self, color: str, text: str, busy: bool = False):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self.test_btn.setEnabled(not busy)
 
     def get_proxy_config(self) -> ProxyConfig:
         """Get proxy configuration from dialog"""

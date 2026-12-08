@@ -1380,6 +1380,34 @@ class AddDownloadDialog(QDialog):
         event.accept()
 
 
+# ═══════════════════════════════════════════════════════════════════
+# Detached QThreads
+# ═══════════════════════════════════════════════════════════════════
+# Dialogs shown with WA_DeleteOnClose destroy their child objects the moment
+# they are closed. A QThread owned by such a dialog (unparented, reachable
+# only from a Python attribute) would then be collected while run() is still
+# executing, which aborts the process with
+# "QThread: Destroyed while thread is still running".
+# Threads detached this way are held here until they actually exit.
+_DETACHED_THREADS: set = set()
+
+
+def _detach_thread_until_done(thread) -> None:
+    """Hold a strong reference to `thread` until it has really stopped."""
+    _DETACHED_THREADS.add(thread)
+
+    def _poll():
+        try:
+            if thread.isRunning():
+                QTimer.singleShot(300, _poll)
+                return
+        except RuntimeError:
+            pass  # underlying C++ object already gone
+        _DETACHED_THREADS.discard(thread)
+
+    QTimer.singleShot(300, _poll)
+
+
 class VideoDownloadDialog(QDialog):
     video_download_requested = pyqtSignal(dict)
     # One dict per selected playlist entry (same shape as the single signal).
@@ -1680,6 +1708,41 @@ class VideoDownloadDialog(QDialog):
     def clear_info_layout(self):
         while self.info_layout.rowCount() > 0:
             self.info_layout.removeRow(self.info_layout.rowCount() - 1)
+
+    def done(self, result):
+        """Release any in-flight info fetch before the dialog is destroyed.
+
+        The dialog is shown with WA_DeleteOnClose, so closing it deletes all
+        of its objects at once — including ``self.worker``, an unparented
+        QThread. Dropping the last reference to it while run() is still
+        executing aborts the process ("QThread: Destroyed while thread is
+        still running"). accept(), reject() and the window close button all
+        funnel through done().
+        """
+        self._release_info_worker()
+        super().done(result)
+
+    def _release_info_worker(self):
+        """Cancel and detach the info fetch without blocking the UI."""
+        worker = self.worker
+        if worker is None:
+            return
+        self.worker = None
+
+        try:
+            worker.cancel()
+        except Exception as e:
+            print(f"⚠️ [Video] cancel while closing the dialog failed: {e}")
+
+        # VideoWorker redefines `finished` as (bool, str), so it cannot also
+        # serve as the QThread-finished hook for deleteLater().
+        for attr in ("info_fetched", "finished"):
+            try:
+                getattr(worker, attr).disconnect()
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+
+        _detach_thread_until_done(worker)
 
     def _fetch_info(self):
         url = self.url_edit.text().strip()

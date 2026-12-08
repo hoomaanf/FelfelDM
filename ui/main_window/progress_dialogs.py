@@ -1,9 +1,7 @@
 """The per-download progress dialog and its pause/resume/cancel actions."""
 
-import os
-
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog
+from PyQt6.QtWidgets import QDialog
 
 from ui.dialogs import DownloadProgressDialog
 
@@ -171,68 +169,33 @@ class ProgressDialogsMixin:
                 return
 
         # ── Force-remove from aria2 FIRST ──
-        try:
-            aria2_gid = self._get_aria2_gid(gid) or gid
-            self.aria2.force_remove(aria2_gid)
-            print(f"🗑️ force_remove sent for {aria2_gid[:12]}")
-        except Exception as e:
-            print(f"❌ force_remove failed: {e}")
-            try:
-                self._worker_remove(gid)
-            except Exception:
-                pass
+        self._force_remove_gids([gid], fallback=self._worker_remove)
 
-        # ── Wait for aria2 to actually release the file handles ──
-        import time as _time
+        # ── Wait for aria2 to release the handles, then delete and update
+        # the UI. Asynchronous on purpose: the old code slept on the GUI
+        # thread for up to 2 s (with a blocking RPC every 100 ms) on every
+        # deletion. The helpers live in RemovalMixin — same composed window.
+        def _finish_delete():
+            if entries:
+                self._delete_paths([e["path"] for e in entries])
 
-        deadline = _time.time() + 2.0
-        while _time.time() < deadline:
-            try:
-                status = self.aria2.get_status(gid)
-                if not status or status.get("status") in (None, "removed"):
-                    break
-            except Exception:
-                break
-            _time.sleep(0.1)
+            self._close_progress_dialogs_for([gid])
 
-        # ── Now delete the files ──
-        if entries:
-            paths = [e["path"] for e in entries]
-            deleted = 0
-            for path in paths:
-                try:
-                    if not os.path.exists(path):
-                        continue
-                    if os.path.isdir(path):
-                        print(f"⚠️ [Delete] Refusing to delete directory: {path}")
-                        continue
-                    if not os.path.isfile(path):
-                        continue
-                    os.remove(path)
-                    deleted += 1
-                    print(f"🗑️ DELETED: {os.path.basename(path)}")
-                except OSError as e:
-                    print(f"⚠️ Delete failed {path}: {e}")
-            print(f"Deleted {deleted} file(s)")
+            for q in self.store.queues:
+                if gid in q.downloads:
+                    q.downloads.remove(gid)
+                if gid in q.downloads_info:
+                    del q.downloads_info[gid]
 
-        QApplication.processEvents()
+            if gid in self._all_downloads:
+                del self._all_downloads[gid]
 
-        # Close the progress dialog for this download.
-        self._close_progress_dialogs_for([gid])
+            self._reset_speed_if_idle()
 
-        for q in self.store.queues:
-            if gid in q.downloads:
-                q.downloads.remove(gid)
-            if gid in q.downloads_info:
-                del q.downloads_info[gid]
+            self.store.save()
+            self._refresh_table()
+            self._queue_list_dirty = True
+            self._refresh_queue_list()
+            self._progress_dialog = None
 
-        if gid in self._all_downloads:
-            del self._all_downloads[gid]
-
-        self._reset_speed_if_idle()
-
-        self.store.save()
-        self._refresh_table()
-        self._queue_list_dirty = True
-        self._refresh_queue_list()
-        self._progress_dialog = None
+        self._after_aria2_release([gid], _finish_delete)

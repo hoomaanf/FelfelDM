@@ -415,6 +415,11 @@ class DataStore:
         self._yt_dirty.set()
 
     def load(self) -> None:
+        # False when there was nothing trustworthy to load (fresh install,
+        # corrupt file, unreadable). Callers that reconcile against external
+        # state — notably the aria2 orphan cleanup in worker.py — must not
+        # treat "we know nothing" as "nothing exists".
+        self.loaded_from_disk = False
         if not self.data_file.exists():
             print("📁 No config file found, using defaults")
             self.queues = [Queue("Default", paused=True)]
@@ -424,6 +429,7 @@ class DataStore:
             try:
                 with open(self.data_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                self.loaded_from_disk = True
 
                 current_version = data.get("version", 1)
                 needs_save_after_migration = False

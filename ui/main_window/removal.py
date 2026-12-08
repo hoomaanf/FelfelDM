@@ -1,8 +1,10 @@
 """Removing downloads (and their files)."""
 
 import os
+import time
 from typing import Any, Dict, List
 
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -46,90 +48,124 @@ class RemovalMixin:
             print("🗑️ [Delete] No files to delete")
 
         # ── STEP 2: Force-remove each gid from aria2 first ──
-        for gid in gids_to_remove:
+        self._force_remove_gids(gids_to_remove)
+
+        # ── STEP 3-5: wait for aria2 to release the files, then delete and
+        # update the UI. The wait is asynchronous: the old implementation
+        # slept on the GUI thread for up to 2 s (with one blocking RPC every
+        # 100 ms) on every single deletion.
+        def _finish_delete():
+            if entries:
+                self._delete_paths([e["path"] for e in entries])
+
+            self._close_progress_dialogs_for(gids_to_remove)
+            # This action is explicitly "remove AND delete files", so the
+            # yt-dlp worker is asked to clean up whatever it produced.
+            self._cancel_video_workers_for(gids_to_remove, delete_files=True)
+
+            for gid in gids_to_remove:
+                for q in self.store.queues:
+                    if gid in q.downloads:
+                        q.downloads.remove(gid)
+                    if gid in q.downloads_info:
+                        del q.downloads_info[gid]
+                if gid in self._all_downloads:
+                    del self._all_downloads[gid]
+
+            self.store.save()
+            self._refresh_table()
+            self._queue_list_dirty = True
+            self._refresh_queue_list()
+            self._update_queue_buttons()
+
+        self._after_aria2_release(gids_to_remove, _finish_delete)
+
+    # ── Shared helpers for the two delete flows ─────────────────────
+
+    def _force_remove_gids(self, gids: List[str], fallback=None) -> None:
+        """Ask aria2 to drop each gid before any file is touched."""
+        for gid in gids:
             try:
                 aria2_gid = self._get_aria2_gid(gid) or gid
                 self.aria2.force_remove(aria2_gid)
                 print(f"🗑️ [Delete] force_remove sent for {aria2_gid[:12]}")
             except Exception as e:
                 print(f"⚠️ [Delete] force_remove failed for {gid}: {e}")
+                if fallback is not None:
+                    try:
+                        fallback(gid)
+                    except Exception:
+                        pass
             try:
                 self.aria2._call("aria2.removeDownloadResult", [gid])
             except Exception:
                 pass
 
-        # ── STEP 3: Give aria2 a moment to release the file handles ──
-        # We poll until the gids are no longer reported by aria2, with
-        # a hard cap so the UI can't hang.
-        import time as _time
+    def _after_aria2_release(
+        self,
+        gids: List[str],
+        on_ready,
+        timeout_ms: int = 2000,
+        interval_ms: int = 100,
+    ) -> None:
+        """Call ``on_ready`` once aria2 stops reporting ``gids``.
 
-        deadline = _time.time() + 2.0
-        remaining = set()
-        while _time.time() < deadline:
-            remaining = set()
-            for gid in gids_to_remove:
+        Polls with a QTimer instead of ``while ... time.sleep(0.1)``: the old
+        version froze the GUI thread for up to two seconds (and issued a
+        blocking RPC every 100 ms) every time a download was deleted. A
+        loopback tellStatus takes well under a millisecond, so polling from
+        the event loop is cheap and the window stays responsive in between.
+        """
+        deadline = time.monotonic() + timeout_ms / 1000.0
+
+        def poll():
+            remaining = []
+            for gid in gids:
                 try:
                     status = self.aria2.get_status(gid)
-                    if status and status.get("status") not in (None, "removed"):
-                        remaining.add(gid)
                 except Exception:
-                    pass
+                    continue  # no longer in aria2 -> handle is released
+                if status and status.get("status") not in (None, "removed"):
+                    remaining.append(gid)
+
             if not remaining:
-                break
-            _time.sleep(0.1)
+                on_ready()
+                return
+            if time.monotonic() >= deadline:
+                print(
+                    f"⚠️ [Delete] {len(remaining)} download(s) still active in "
+                    f"aria2 after {timeout_ms / 1000:.0f}s; proceeding anyway"
+                )
+                on_ready()
+                return
+            QTimer.singleShot(interval_ms, poll)
 
-        if remaining:
-            print(
-                f"⚠️ [Delete] {len(remaining)} download(s) still active in "
-                f"aria2 after 2s; proceeding to delete files anyway"
-            )
+        # Let the caller return (and the window repaint) before the first RPC.
+        QTimer.singleShot(0, poll)
 
-        # ── STEP 4: Now delete the files ──
-        # Re-collect paths (aria2 may have just released the files) and
-        # delete them with the same safe checks as before.
-        if entries:
-            paths = [e["path"] for e in entries]
-            deleted = 0
-            for path in paths:
-                try:
-                    if not os.path.exists(path):
-                        continue
-                    if os.path.isdir(path):
-                        print(f"⚠️ [Delete] Refusing to delete directory: {path}")
-                        continue
-                    if not os.path.isfile(path):
-                        continue
-                    os.remove(path)
-                    deleted += 1
-                    print(f"🗑️ DELETED: {os.path.basename(path)}")
-                except PermissionError as e:
-                    print(f"⚠️ Permission denied: {path}: {e}")
-                except OSError as e:
-                    print(f"⚠️ Delete failed {path}: {e}")
-                except Exception as e:
-                    print(f"⚠️ Unexpected error deleting {path}: {e}")
-            print(f"Deleted {deleted} file(s)")
-
-        # ── STEP 5: Remove from UI + store ──
-        self._close_progress_dialogs_for(gids_to_remove)
-        # This action is explicitly "remove AND delete files", so the
-        # yt-dlp worker is asked to clean up whatever it produced.
-        self._cancel_video_workers_for(gids_to_remove, delete_files=True)
-
-        for gid in gids_to_remove:
-            for q in self.store.queues:
-                if gid in q.downloads:
-                    q.downloads.remove(gid)
-                if gid in q.downloads_info:
-                    del q.downloads_info[gid]
-            if gid in self._all_downloads:
-                del self._all_downloads[gid]
-
-        self.store.save()
-        self._refresh_table()
-        self._queue_list_dirty = True
-        self._refresh_queue_list()
-        self._update_queue_buttons()
+    def _delete_paths(self, paths: List[str]) -> int:
+        """Delete files, refusing directories and non-regular files."""
+        deleted = 0
+        for path in paths:
+            try:
+                if not os.path.exists(path):
+                    continue
+                if os.path.isdir(path):
+                    print(f"⚠️ [Delete] Refusing to delete directory: {path}")
+                    continue
+                if not os.path.isfile(path):
+                    continue
+                os.remove(path)
+                deleted += 1
+                print(f"🗑️ DELETED: {os.path.basename(path)}")
+            except PermissionError as e:
+                print(f"⚠️ Permission denied: {path}: {e}")
+            except OSError as e:
+                print(f"⚠️ Delete failed {path}: {e}")
+            except Exception as e:
+                print(f"⚠️ Unexpected error deleting {path}: {e}")
+        print(f"Deleted {deleted} file(s)")
+        return deleted
 
     def _remove_selected(self) -> None:
         selected = self.table.selectionModel().selectedRows()
