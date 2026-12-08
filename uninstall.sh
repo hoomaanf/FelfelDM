@@ -101,6 +101,9 @@ sudo rm -rf /usr/share/felfeldm
 sudo rm -rf /usr/local/share/felfeldm
 sudo rm -rf ~/.local/share/felfeldm
 
+# Licence text installed by install.sh
+sudo rm -rf /usr/share/licenses/felfeldm
+
 # Any other possible locations
 sudo rm -rf /opt/felfeldm
 

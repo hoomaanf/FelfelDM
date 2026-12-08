@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Modern download manager for Linux with queue management, speed limiting and proxy support"
 arch=('any')
 url="https://github.com/hoomaanf/FelfelDM"
-license=('Apache-2.0')
+license=('MIT')
 
 depends=(
     python
@@ -65,6 +65,12 @@ package() {
 
     [ -f requirements.txt ] && install -Dm644 requirements.txt \
         "$pkgdir/usr/share/felfeldm/requirements.txt"
+
+    # The licence text ships with the package too: `license=('MIT')` only
+    # declares it, and until now the repo had no LICENSE file at all while
+    # the README badge claimed MIT.
+    install -Dm644 LICENSE \
+        "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
     install -Dm755 /dev/stdin \
         "$pkgdir/usr/bin/FelfelDM" <<'EOF'

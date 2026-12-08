@@ -240,6 +240,14 @@ done
 [ -f "$SOURCE_DIR/README.md" ] && $SUDO cp "$SOURCE_DIR/README.md" "$INSTALL_DIR"
 [ -f "$SOURCE_DIR/requirements.txt" ] && $SUDO cp "$SOURCE_DIR/requirements.txt" "$INSTALL_DIR"
 
+# Licence text: ship it next to the app and in the standard
+# /usr/share/licenses/ location, matching what PKGBUILD installs.
+[ -f "$SOURCE_DIR/LICENSE" ] && $SUDO cp "$SOURCE_DIR/LICENSE" "$INSTALL_DIR"
+if [ -f "$SOURCE_DIR/LICENSE" ]; then
+    $SUDO mkdir -p /usr/share/licenses/felfeldm
+    $SUDO cp "$SOURCE_DIR/LICENSE" /usr/share/licenses/felfeldm/LICENSE
+fi
+
 # Create __init__.py if needed
 if [ ! -f "$INSTALL_DIR/core/__init__.py" ]; then
     $SUDO touch "$INSTALL_DIR/core/__init__.py"

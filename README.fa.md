@@ -1120,6 +1120,12 @@ python3 main.py
 
 ---
 
+## 📄 لایسنس
+
+FelfelDM تحت [لایسنس MIT](./LICENSE) منتشر می‌شود.
+
+---
+
 ## 📞 پشتیبانی
 
 - 🐛 **Issues**: [GitHub Issues](https://github.com/hoomaanf/FelfelDM/issues)
