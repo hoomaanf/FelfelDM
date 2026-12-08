@@ -7,7 +7,6 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
     QFrame,
     QTabWidget,
@@ -16,114 +15,11 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QApplication,
 )
-from PyQt6.QtCore import QPoint, Qt, QUrl, QTimer, pyqtSignal, QRect
-from PyQt6.QtGui import QDesktopServices, QColor, QFont, QPainter, QBrush, QPixmap, QPen
+from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QFont
 from core.video_worker import VideoWorker
 from utils.helpers import format_size, get_icon
-import tempfile
-
-
-def _make_stripe_pixmap(
-    stripe_color: str, base_color: str, width: int = 16, height: int = 16
-) -> QPixmap:
-    pixmap = QPixmap(width, height)
-    pixmap.fill(QColor(base_color))
-
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-    painter.setPen(QPen(QColor(stripe_color), 4, Qt.PenStyle.SolidLine))
-
-    for x in range(-height, width + height, 8):
-        painter.drawLine(x, height, x + height, 0)
-
-    painter.end()
-    return pixmap
-
-
-class StripedProgressBar(QProgressBar):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._base_color = "#89b4fa"
-        self._stripe_color = "#f9e2af"
-        self._striped = False
-        self._stripe_pixmap = None
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def _build_pixmap(self):
-        self._stripe_pixmap = _make_stripe_pixmap(self._stripe_color, self._base_color)
-        self._stripe_path = os.path.join(
-            tempfile.gettempdir(), f"felfel_stripe_{id(self)}.png"
-        )
-        self._stripe_pixmap.save(self._stripe_path, "PNG")
-
-    def _build_style(self):
-        if self._striped and self._stripe_pixmap:
-            bg = f'url("{self._stripe_path}") repeat'
-        else:
-            bg = self._base_color
-
-        return f"""
-            QProgressBar {{
-                border: none;
-                border-radius: 8px;
-                background: palette(midlight);
-            }}
-            QProgressBar::chunk {{
-                border-radius: 8px;
-                background: {bg};
-            }}
-        """
-
-    def set_color(self, color: str):
-        self._base_color = color
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def set_striped(self, striped: bool, stripe_color: str = None):
-        self._striped = striped
-        if stripe_color:
-            self._stripe_color = stripe_color
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-
-        if self.value() >= self.maximum():
-            return
-
-        rect = self.rect()
-        value_range = self.maximum() - self.minimum()
-        if value_range <= 0:
-            return
-
-        fraction = (self.value() - self.minimum()) / value_range
-        filled_width = int(rect.width() * fraction)
-        if filled_width <= 0:
-            return
-
-        radius = 8
-        cover_width = radius
-        cover_rect = QRect(
-            filled_width - cover_width,
-            0,
-            cover_width,
-            rect.height(),
-        )
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        painter.setPen(Qt.PenStyle.NoPen)
-
-        if self._striped:
-            painter.setClipRect(cover_rect)
-            painter.drawTiledPixmap(rect, self._stripe_pixmap, QPoint(0, 0))
-        else:
-            painter.setBrush(QBrush(QColor(self._base_color)))
-            painter.drawRect(cover_rect)
-
-        painter.end()
+from ui.widgets import StripedProgressBar
 
 
 class VideoProgressDialog(QDialog):

@@ -6,27 +6,20 @@ import socket
 
 from PyQt6.QtWidgets import *
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
     QDesktopServices,
     QFont,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
 )
-import tempfile
 from PyQt6.QtCore import *
-from PyQt6.QtCore import QRectF
 
 from core.data_store import Queue
 from utils.helpers import get_icon
 from utils.style import make_primary
 from utils.helpers import format_size
 from datetime import time as dtime
-from core.proxy_manager import ProxyType, ProxyConfig
 from core.size_fetcher_worker import SizeFetcherWorker
 from core.error_classifier import summarize_detailed
+from ui.widgets import StripedProgressBar
 
 # ═══════════════════════════════════════════════════════════════════
 # Base / reusable widgets
@@ -150,117 +143,6 @@ class _ClickableCheckboxWidget(QWidget):
 
     def set_checked(self, checked: bool):
         self._cb.setChecked(checked)
-
-
-def _make_stripe_pixmap(
-    stripe_color: str, base_color: str, width: int = 16, height: int = 16
-) -> QPixmap:
-    pixmap = QPixmap(width, height)
-    pixmap.fill(QColor(base_color))
-
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-    painter.setPen(QPen(QColor(stripe_color), 4, Qt.PenStyle.SolidLine))
-
-    for x in range(-height, width + height, 8):
-        painter.drawLine(x, height, x + height, 0)
-
-    painter.end()
-    return pixmap
-
-
-class StripedProgressBar(QProgressBar):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._base_color = "#89b4fa"
-        self._stripe_color = "#f9e2af"
-        self._striped = False
-        self._stripe_pixmap = None
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def _build_pixmap(self):
-        self._stripe_pixmap = _make_stripe_pixmap(self._stripe_color, self._base_color)
-        self._stripe_path = os.path.join(
-            tempfile.gettempdir(), f"felfel_stripe_{id(self)}.png"
-        )
-        self._stripe_pixmap.save(self._stripe_path, "PNG")
-
-    def _build_style(self):
-        if self._striped and self._stripe_pixmap:
-            bg = f'url("{self._stripe_path}") repeat'
-        else:
-            bg = self._base_color
-
-        return f"""
-            QProgressBar {{
-                border: none;
-                border-radius: 8px;
-                background: palette(midlight);
-            }}
-            QProgressBar::chunk {{
-                border-radius: 8px;
-                background: {bg};
-            }}
-        """
-
-    def set_color(self, color: str):
-        self._base_color = color
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def set_striped(self, striped: bool, stripe_color: str = None):
-        self._striped = striped
-        if stripe_color:
-            self._stripe_color = stripe_color
-        self._build_pixmap()
-        self.setStyleSheet(self._build_style())
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-
-        if self.value() >= self.maximum():
-            return
-
-        rect = self.rect()
-        value_range = self.maximum() - self.minimum()
-        if value_range <= 0:
-            return
-
-        fraction = (self.value() - self.minimum()) / value_range
-        filled_width = int(rect.width() * fraction)
-        if filled_width <= 0:
-            return
-
-        radius = 8
-        cover_width = radius
-        cover_rect = QRect(
-            filled_width - cover_width,
-            0,
-            cover_width,
-            rect.height(),
-        )
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-
-        if self._striped:
-
-            path = QPainterPath()
-            path.addRoundedRect(
-                QRectF(0, 0, filled_width, rect.height()), radius, radius
-            )
-            painter.setClipPath(path)
-            painter.drawTiledPixmap(rect, self._stripe_pixmap, QPoint(0, 0))
-        else:
-
-            painter.setBrush(QBrush(QColor(self._base_color)))
-            painter.drawRoundedRect(
-                QRectF(0, 0, filled_width, rect.height()), radius, radius
-            )
-
-        painter.end()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -3959,139 +3841,6 @@ class DownloadProgressDialog(QDialog):
         else:
             self.action_btn.setEnabled(False)
             self.cancel_btn.setEnabled(False)
-
-
-class ProxyDialog(QDialog):
-    def __init__(
-        self, proxy_config: ProxyConfig = None, parent=None, title="Proxy Settings"
-    ):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setMinimumWidth(450)
-        self.setMinimumHeight(200)
-        self.setSizeGripEnabled(True)
-
-        self.proxy_config = proxy_config or ProxyConfig()
-
-        main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(10)
-        main_layout.setContentsMargins(16, 12, 16, 16)
-
-        self.enable_cb = QCheckBox("Enable Proxy")
-        self.enable_cb.setChecked(self.proxy_config.enabled)
-        self.enable_cb.toggled.connect(self._toggle_enable)
-        main_layout.addWidget(self.enable_cb)
-
-        form_group = QGroupBox("Proxy Configuration")
-        form_layout = QFormLayout(form_group)
-        form_layout.setSpacing(6)
-
-        self.type_combo = QComboBox()
-        self.type_combo.addItems([t.value.upper() for t in ProxyType])
-        current_type = self.proxy_config.type.value.upper()
-        index = self.type_combo.findText(current_type)
-        if index >= 0:
-            self.type_combo.setCurrentIndex(index)
-        form_layout.addRow("Type:", self.type_combo)
-
-        self.host_edit = QLineEdit(self.proxy_config.host)
-        self.host_edit.setPlaceholderText("proxy.example.com or 127.0.0.1")
-        form_layout.addRow("Host:", self.host_edit)
-
-        self.port_spin = QSpinBox()
-        self.port_spin.setRange(1, 65535)
-        self.port_spin.setValue(self.proxy_config.port)
-        form_layout.addRow("Port:", self.port_spin)
-
-        auth_label = QLabel("Authentication (optional)")
-        auth_label.setStyleSheet("font-weight: 500; margin-top: 4px;")
-        form_layout.addRow(auth_label)
-
-        self.username_edit = QLineEdit(self.proxy_config.username or "")
-        self.username_edit.setPlaceholderText("Username")
-        form_layout.addRow("Username:", self.username_edit)
-
-        self.password_edit = QLineEdit(self.proxy_config.password or "")
-        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setPlaceholderText("Password")
-        form_layout.addRow("Password:", self.password_edit)
-
-        main_layout.addWidget(form_group)
-
-        test_btn = QPushButton(get_icon("view-refresh"), "Test Proxy Connection")
-        test_btn.clicked.connect(self._test_proxy)
-        main_layout.addWidget(test_btn)
-
-        self.status_label = QLabel("")
-        self.status_label.setStyleSheet("font-size: 11px; padding: 4px;")
-        main_layout.addWidget(self.status_label)
-
-        btn_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        btn_box.accepted.connect(self.accept)
-        btn_box.rejected.connect(self.reject)
-        main_layout.addWidget(btn_box)
-
-        self._toggle_enable(self.proxy_config.enabled)
-
-    def _toggle_enable(self, checked):
-        self.type_combo.setEnabled(checked)
-        self.host_edit.setEnabled(checked)
-        self.port_spin.setEnabled(checked)
-        self.username_edit.setEnabled(checked)
-        self.password_edit.setEnabled(checked)
-
-    def _test_proxy(self):
-        config = self.get_proxy_config()
-        if not config.is_valid():
-            self.status_label.setText("Invalid proxy configuration")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-            return
-
-        try:
-            import requests
-
-            proxy_url = config._build_proxy_url()
-            proxies = {"http": proxy_url, "https": proxy_url}
-
-            self.status_label.setText("Testing connection...")
-            self.status_label.setStyleSheet("color: #f39c12; font-size: 11px;")
-            QApplication.processEvents()
-
-            response = requests.get(
-                "https://www.google.com", proxies=proxies, timeout=10
-            )
-
-            if response.status_code == 200:
-                self.status_label.setText("Proxy is working!")
-                self.status_label.setStyleSheet("color: #27ae60; font-size: 11px;")
-            else:
-                self.status_label.setText(f"Status: {response.status_code}")
-                self.status_label.setStyleSheet("color: #f39c12; font-size: 11px;")
-
-        except requests.exceptions.Timeout:
-            self.status_label.setText("Connection timeout")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except requests.exceptions.ConnectionError:
-            self.status_label.setText("Connection failed")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-        except Exception as e:
-            self.status_label.setText(f"Error: {str(e)[:50]}")
-            self.status_label.setStyleSheet("color: #e74c3c; font-size: 11px;")
-
-    def get_proxy_config(self) -> ProxyConfig:
-        type_str = self.type_combo.currentText().lower()
-        proxy_type = ProxyType(type_str)
-
-        return ProxyConfig(
-            proxy_type=proxy_type,
-            host=self.host_edit.text().strip(),
-            port=self.port_spin.value(),
-            username=self.username_edit.text().strip() or None,
-            password=self.password_edit.text().strip() or None,
-            enabled=self.enable_cb.isChecked(),
-        )
 
 
 class ShutdownCountdownDialog(QDialog):
