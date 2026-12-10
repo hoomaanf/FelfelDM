@@ -81,6 +81,7 @@ class Aria2RPC:
         disable_ssl_verify: bool,
         max_concurrent: int,
         max_tries: int,
+        multiple_interface: str = "",
     ) -> str:
         """Write aria2 config file with secret and other options.
 
@@ -115,6 +116,15 @@ class Aria2RPC:
             "pause=true",
             "check-certificate=" + ("false" if disable_ssl_verify else "true"),
         ]
+
+        if multiple_interface:
+            # Never let a stale/down interface into the conf: aria2 refuses
+            # to start if it cannot bind every name listed here.
+            from core import net_interfaces
+
+            usable = net_interfaces.resolve_spec(multiple_interface).usable
+            if usable:
+                lines.append("multiple-interface=" + ",".join(usable))
 
         if self.secret:
             # The one line that must never appear on the command line.
@@ -262,6 +272,7 @@ class Aria2RPC:
         max_concurrent: int = 5,
         max_tries: int = 5,
         disable_ssl_verify: bool = False,
+        multiple_interface: str = "",
     ) -> bool:
         try:
             self._ensure_session_file()
@@ -271,6 +282,7 @@ class Aria2RPC:
                 disable_ssl_verify=disable_ssl_verify,
                 max_concurrent=max_concurrent,
                 max_tries=max_tries,
+                multiple_interface=multiple_interface,
             )
 
             print(f"🚀 Starting aria2 (port={self.port}, conf={conf_path})")

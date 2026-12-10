@@ -327,6 +327,9 @@ class DataStore:
             "aria2_port": 6800,
             "aria2_secret": "",
             "connections": 8,
+            # Comma-separated NIC names for aria2's --multiple-interface.
+            # Empty means "use the system default route".
+            "multiple_interface": "",
             "max_tries": 5,
             "max_retry_attempts": 5,
             "max_concurrent": 5,

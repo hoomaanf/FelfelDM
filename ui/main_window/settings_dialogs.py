@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core import net_interfaces, net_routing
 from ui.dialogs import SettingsDialog
 from ui.export_dialog import ExportDialog
 from utils.helpers import get_icon, get_resource_path
@@ -35,6 +36,7 @@ class SettingsDialogsMixin:
         old_port = self.store.settings.get("aria2_port", 6800)
         old_host = self.store.settings.get("aria2_host", "http://localhost")
         old_secret = self.store.settings.get("aria2_secret", "")
+        old_interfaces = (self.store.settings.get("multiple_interface") or "").strip()
 
         s = dlg.get_settings()
         self.store.settings.update(s)
@@ -47,20 +49,28 @@ class SettingsDialogsMixin:
         new_port = self.store.settings.get("aria2_port", 6800)
         new_host = self.store.settings.get("aria2_host", "http://localhost")
         new_secret = self.store.settings.get("aria2_secret", "")
+        new_interfaces = (self.store.settings.get("multiple_interface") or "").strip()
 
         needs_restart = (
             old_ssl != new_ssl
             or old_port != new_port
             or old_host != new_host
             or old_secret != new_secret
+            # aria2 reads --multiple-interface once, at process start.
+            or old_interfaces != new_interfaces
         )
+
+        # Routing must follow the setting: without per-interface rules the
+        # kernel sends every bound socket out of one default route.
+        self._sync_multi_interface_routing(old_interfaces, new_interfaces)
 
         if needs_restart:
 
             reply = QMessageBox.information(
                 self,
                 "Restart Required",
-                "Some settings (SSL, Port, Host, Secret) require restarting aria2.\n\n"
+                "Some settings (SSL, Port, Host, Secret, Network Interfaces) require "
+                "restarting aria2.\n\n"
                 "Please restart FelfelDM for changes to take effect.\n\n"
                 "Do you want to restart now?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -104,6 +114,146 @@ class SettingsDialogsMixin:
                 )
 
         self._refresh_table()
+
+    def _show_tray_message(self, title: str, body: str, icon) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            print(f"{title}: {body}")
+            return
+        try:
+            tray.showMessage(title, body, icon, 8000)
+        except Exception:
+            pass
+
+    def _sync_multi_interface_routing(self, old_spec: str, new_spec: str) -> None:
+        """Add or remove the policy-routing rules that multi-interface needs.
+
+        aria2 only binds sockets to the selected interfaces' addresses; the
+        kernel still chooses the egress device from the routing table, so with
+        two default routes every bound socket leaves through the lowest-metric
+        one.  Per-interface tables plus ``ip rule`` entries fix that.  They
+        need root, so they are created here with the user's explicit consent
+        (through pkexec) and removed as soon as the setting changes.
+        """
+        applied = net_routing.load_state()
+
+        # Interfaces cleared: remove whatever FelfelDM created.
+        if not new_spec:
+            if applied:
+                ok, message = net_routing.clear_routing(applied)
+                if not ok:
+                    QMessageBox.warning(
+                        self,
+                        "Routing Not Removed",
+                        "The multi-interface routing rules could not be "
+                        f"removed:\n\n{message}",
+                    )
+            return
+
+        usable = net_interfaces.resolve_spec(new_spec).usable
+        plan = net_routing.build_plan(usable)
+        changed = new_spec.strip() != old_spec.strip()
+
+        # Nothing usable (or none with an IPv4 gateway): drop rules left from a
+        # previous selection.  A single interface still needs its rule: it is
+        # what forces traffic through it instead of the default route.
+        if not usable or not plan.specs:
+            if applied:
+                net_routing.clear_routing(applied)
+            if changed:
+                self._report_skipped_interfaces(plan)
+            return
+
+        applied_ifaces = {spec.iface for spec in applied}
+        plan_ifaces = {spec.iface for spec in plan.specs}
+        if applied_ifaces == plan_ifaces and net_routing.is_configured(plan.specs):
+            # Already set up for this selection; just explain anything that
+            # could not be routed (only when the user actually changed it).
+            if changed:
+                self._report_skipped_interfaces(plan)
+            return
+
+        if not changed:
+            # Unchanged setting: a missing configuration (for example after a
+            # reboot) is reported once at startup, not on every unrelated save.
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Multi-Interface Routing",
+            "aria2 will open connections on the selected interfaces, but Linux "
+            "sends them all through one default route unless FelfelDM adds "
+            "source-based routing rules.\n\n"
+            "Add them now? You will be asked for your administrator password. "
+            "FelfelDM only uses 'ip rule' and 'ip route', and removes them "
+            "again when you clear or change this setting.\n\n"
+            "Note: downloads on these interfaces will bypass any VPN. "
+            "Interfaces without their own IPv4 default route (for example a "
+            "VPN tunnel) cannot be aggregated and will be skipped.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._show_tray_message(
+                "Multi-interface routing not set up",
+                "All connections will use the system default route. Open "
+                "Settings → Network Interfaces to set it up later.",
+                QSystemTrayIcon.MessageIcon.Warning,
+            )
+            return
+
+        if applied and applied_ifaces != plan_ifaces:
+            net_routing.clear_routing(applied)
+
+        ok, message = net_routing.apply_routing(plan.specs)
+        if not ok:
+            QMessageBox.warning(
+                self,
+                "Routing Not Configured",
+                "The routing rules could not be added:\n\n"
+                f"{message}\n\nThe setting is saved; downloads keep using the "
+                "system default route until the routing is set up.",
+            )
+            return
+
+        problems = net_routing.verify_egress(plan.specs)
+        if problems:
+            QMessageBox.warning(
+                self,
+                "Routing Not Effective",
+                "The rules were added, but traffic is still not leaving through "
+                "the selected interfaces:\n\n"
+                + "\n".join(f"• {problem}" for problem in problems)
+                + "\n\nAnother tool (for example a VPN) may be intercepting "
+                "this traffic.",
+            )
+            return
+
+        self._report_skipped_interfaces(plan)
+
+        self._show_tray_message(
+            "Multi-interface routing ready",
+            "Each selected interface now carries its own connections: "
+            + net_routing.summarize(plan.specs),
+            QSystemTrayIcon.MessageIcon.Information,
+        )
+
+    def _report_skipped_interfaces(self, plan) -> None:
+        """Explain interfaces that got no routing rule, and why."""
+        if not plan.problems:
+            return
+
+        active = net_routing.summarize(plan.specs) if plan.specs else "none"
+        QMessageBox.information(
+            self,
+            "Some Interfaces Skipped",
+            f"Routing rules are active for: {active}\n\n"
+            "These selected interfaces were skipped:\n"
+            + "\n".join(f"• {problem}" for problem in plan.problems)
+            + "\n\naria2 still opens connections over them, but Linux sends "
+            "that traffic through the system default route, so it will not be "
+            "aggregated.",
+        )
 
     def _show_about(self) -> None:
         dialog = QDialog(self)

@@ -75,6 +75,7 @@ bash <(curl -s https://raw.githubusercontent.com/hoomaanf/FelfelDM/main/install.
 - 🖱️ **Open Completed Files on Double-Click** — Double-click a completed download to open the file with the system default application (`Ctrl+Double-Click` opens the details dialog)
 - 📥 **Drag & Drop** — Drag links, plain-text URLs, or `.txt` files containing URLs onto the downloads table to open the Add to Queue dialog
 - ⌨️ **Keyboard Shortcuts** — Full keyboard navigation for power users
+- 🌐 **Multi-Interface Downloads** — Spread one download across several network cards (Wi-Fi + Ethernet + phone tethering) and let FelfelDM add the routing rules that make each card actually carry its share — see [Multi-Interface Downloads](#multi-interface-downloads-link-aggregation)
 
 ### Download Rules
 
@@ -561,6 +562,72 @@ FelfelDM supports proxy configuration at three levels:
 - Proxy settings from the main dialog are automatically applied to the download progress window
 - No need to re-enter proxy details in the progress dialog
 
+### Multi-Interface Downloads (Link Aggregation)
+
+FelfelDM can spread **one download** over several network interfaces at the same time — for example home Wi-Fi plus a phone's USB tethering — and use the combined bandwidth of both links.
+
+#### How it works (three layers)
+
+1. **aria2 splits the file.** The download is divided into as many ranges as there are connections (`Default Connections`, 8 by default, up to 16) and each range is fetched with an HTTP `Range` request. One file, several simultaneous connections.
+2. **aria2 binds each connection to a card.** With `--multiple-interface`, aria2 rotates new sockets over the selected interfaces, so with 8 connections roughly 4 bind to each card's IP address.
+3. **FelfelDM routes each source address out of its own card.** Binding alone is not enough: Linux still picks the egress interface from the routing table, so with two default routes every socket would leave through the lower-metric one (the phone, for example). FelfelDM therefore adds one routing table per interface plus an `ip rule` that sends packets whose source is that interface's address to its own table:
+
+| Interface | Rule | Table |
+| --- | --- | --- |
+| `wlan0` (192.168.1.9) | `from 192.168.1.9 lookup 10003` | `10003` → `default via 192.168.1.1 dev wlan0` |
+| `enp0s20f0u10u1` (172.17.73.208) | `from 172.17.73.208 lookup 10010` | `10010` → `default via 172.17.73.146 dev enp0s20f0u10u1` |
+
+Table numbers are `10000 + ifindex` and rule priorities `1000 + ifindex`, so they are evaluated **before** VPN mark rules (usually 9000+).
+
+#### Requirements
+
+- **aria2 1.36 or newer** (`--multiple-interface` was added there; FelfelDM ships with 1.37+).
+- **Two or more interfaces that really have their own internet connection.** Two NICs on the same router share one line — there is nothing to add up.
+- Each selected interface needs an **IPv4 address and its own default route**. VPN/`tun` interfaces have neither and are skipped.
+- `pkexec` and a polkit agent (a normal desktop session has both) to add the routing rules.
+
+#### Enabling it
+
+1. **Settings → General → Network Interfaces → Select...**
+2. Tick two or more interfaces. The list shows each card's state and address; a card without its own IPv4 default route is marked `no default route`.
+3. Drag to reorder (or use **Move up / Move down**). Order matters for servers that allow only one connection: the **first** interface carries such downloads.
+4. OK → OK. FelfelDM asks whether to add the routing rules; accept and enter your administrator password.
+5. Restart FelfelDM when asked — aria2 reads `--multiple-interface` only at startup.
+
+#### What the app creates
+
+The rules are applied with `ip rule` / `ip route` by [`utils/net_routing_helper.py`](./utils/net_routing_helper.py), started through `pkexec`. The helper validates every value (interface name, IPv4 address, prefix, table, priority) and refuses an address that is not assigned to that interface. FelfelDM then verifies with `ip route get` that each source really leaves its own interface, and stores what it created in `~/.config/felfelDM/routing_state.json` so it can remove exactly those rules later.
+
+#### Removing it / after a reboot
+
+- **Disable or change the selection** and save: FelfelDM removes its rules again.
+- **Kernel rules do not survive a reboot.** Because the state file exists, FelfelDM offers to restore them at startup; accepting asks for the administrator password once.
+- Selecting a **single** interface with routing enabled forces downloads through it, even when another default route would otherwise win (e.g. "use only Wi-Fi" while a phone tether is connected).
+
+#### Limits and caveats
+
+- The server must support `Range` and multiple connections; otherwise the download uses one connection and only the first interface.
+- The total is not guaranteed. Connections are spread evenly, not by capacity; the slowest link's share can lag behind. aria2 moves leftover pieces to faster connections, but the last pieces decide the finish time.
+- Downloads on the selected interfaces **bypass the VPN** (the prompt warns about this).
+- IPv4 traffic is routed per interface; IPv6 connections are not steered (most setups have no global IPv6).
+- The sum is limited by the server/CDN as well. Two links of 20 + 10 Mbps typically give ~27–28 Mbps of payload, not exactly 30.
+- In daemon/service mode FelfelDM already runs as root and applies the rules directly, without `pkexec`.
+
+#### Verifying it
+
+```bash
+# Both rules should exist
+ip rule show | grep -E '100[0-9]|10[0-9]{3}'
+
+# Each source address must leave through its own card
+ip route get 8.8.8.8 from 192.168.1.9       # -> dev wlan0
+ip route get 8.8.8.8 from 172.17.73.208     # -> dev enp0s20f0u10u1
+
+# Live per-card throughput during a download
+while true; do for i in wlan0 enp0s20f0u10u1; do
+  printf '%s %s\n' "$i" "$(cat /sys/class/net/$i/statistics/rx_bytes)"; done; sleep 2; done
+```
+
 ### Keyboard Shortcuts
 
 FelfelDM supports comprehensive keyboard shortcuts for efficient usage:
@@ -780,6 +847,8 @@ FelfelDM launches its own `aria2c` and keeps full control over its lifetime.
 - **Only stops aria2 instances started with *our* config file** (`--conf-path=~/.config/felfelDM/aria2.conf`); any other `aria2c` on the machine is left alone
 - Verifies PID identity via `/proc/<pid>/cmdline` before killing, so a stale PID file cannot hit an unrelated process
 - Registers `atexit` cleanup so even an unhandled exception still stops aria2
+- Writes only **currently usable** interfaces into `multiple-interface=...`: a card that is down or has no address is skipped (with a tray notification) instead of letting aria2 abort on startup
+- Captures aria2's stdout/stderr in `~/.config/felfelDM/aria2.log` (mode `0600`, rotated at 1 MB) and shows the last lines in a dialog when aria2 fails to start
 
 **What this fixes:**
 
@@ -806,6 +875,8 @@ FelfelDM/
     │   ├── error_classifier.py        # Classifies aria2 errors (transient vs permanent)
     │   ├── file_size_fetcher.py       # File size fetcher (HEAD → RANGE → STREAM → yt-dlp)
     │   ├── local_server.py            # Local HTTP server for extension
+    │   ├── net_interfaces.py          # NIC discovery/validation for --multiple-interface
+    │   ├── net_routing.py             # Policy-routing plan/apply/state for multi-interface
     │   ├── proxy_manager.py           # Proxy configuration
     │   ├── queue_worker.py            # Queue operation worker
     │   ├── schedule_manager.py        # Schedule thread
@@ -852,6 +923,7 @@ FelfelDM/
     │   ├── __init__.py
     │   ├── helpers.py                 # Helper functions
     │   ├── logger.py                  # Logging setup (file + UI)
+    │   ├── net_routing_helper.py      # Root helper (pkexec): ip rule/ip route for multi-NIC
     │   └── style.py                   # Theme styles
     ├── FelfelDM-extension/            # Browser extension
     │   ├── background.js
@@ -1082,11 +1154,27 @@ This has been fixed in the latest version. Update FelfelDM to get the fix.
 2. Update FelfelDM to the latest version — new sizes are fetched from the server
 3. If the issue persists, delete the cache files in `~/.config/felfelDM/` and restart
 
+### Multi-interface download uses only one card
+
+1. Check the rules: `ip rule show | grep -E '100[0-9]|10[0-9]{3}'`. Two rules should exist. If one is missing, that interface was skipped — open **Settings → Network Interfaces** and look for `no default route` (VPN/tunnel interfaces cannot be aggregated).
+2. If both rules exist but traffic still leaves one card, the server may not support multiple connections. Check with `curl -sSI <url> | grep -i accept-ranges`; without `bytes`, aria2 uses one connection and therefore one card.
+3. If `ip route get 8.8.8.8 from <address>` still points at the other card, another tool (usually a VPN) is intercepting traffic. FelfelDM warns about this after setting the rules up.
+
+### The routing password prompt does not appear
+
+The rules need `pkexec` and a polkit agent — both are part of a normal desktop session. In a headless or service session, run FelfelDM as a service (it runs as root and applies the rules directly) or run the command FelfelDM prints with `sudo`.
+
+### Routing rules disappeared after reboot
+
+Expected: `ip rule` / `ip route` entries are not persistent. On the next start FelfelDM offers to restore them (state is kept in `~/.config/felfelDM/routing_state.json`).
+
 ### Where are the logs?
 
 FelfelDM writes logs to `~/.cache/felfelDM/logs/app.log`. You can open a live view from **View → Show Logs** or press **`Ctrl+L`** without leaving the app.
 
 The log file rotates automatically to keep it small.
+
+aria2's own output (including interface-binding errors) is written to `~/.config/felfelDM/aria2.log`, and the last lines are shown in a dialog when aria2 fails to start.
 
 To send logs for a bug report, open the log window and copy the relevant lines, or attach the `app.log` file directly.
 

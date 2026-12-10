@@ -32,6 +32,10 @@ from typing import List, Optional
 CONFIG_DIR = os.path.expanduser("~/.config/felfelDM")
 CONF_PATH = os.path.join(CONFIG_DIR, "aria2.conf")
 PID_FILE = os.path.join(CONFIG_DIR, "aria2.pid")
+# aria2's own stderr/stdout. Kept so a failed start (bad interface, port in
+# use, broken conf) can be explained to the user instead of dying silently.
+LOG_PATH = os.path.join(CONFIG_DIR, "aria2.log")
+_LOG_MAX_BYTES = 1_048_576
 
 _proc: Optional[subprocess.Popen] = None
 _atexit_registered = False
@@ -92,10 +96,43 @@ def _write_pid_file(pid: int, pid_file: str) -> None:
         print(f"⚠️ Could not write aria2 PID file: {e}")
 
 
+def _open_log(path: str):
+    """Open aria2's log for append, rotating it once it gets large.
+
+    Returns a binary file object, or None when the log cannot be opened (in
+    which case we fall back to discarding output, as before).
+    """
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            if os.path.getsize(path) > _LOG_MAX_BYTES:
+                os.replace(path, path + ".old")
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        return os.fdopen(fd, "ab", buffering=0)
+    except OSError:
+        return None
+
+
+def log_tail(lines: int = 8, path: str = LOG_PATH) -> List[str]:
+    """Return the last non-empty lines of aria2's log (best effort)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 16384))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if line.strip()][-lines:]
+
+
 def spawn(
     conf_path: str = CONF_PATH,
     pid_file: str = PID_FILE,
     parent_pid: Optional[int] = None,
+    log_path: str = LOG_PATH,
 ) -> subprocess.Popen:
     """Start aria2c as our child and remember it. Raises FileNotFoundError
     when aria2c is not installed."""
@@ -105,17 +142,34 @@ def spawn(
         "aria2c",
         "--enable-rpc",
         f"--conf-path={conf_path}",
+        # Keep the log useful without the extreme verbosity of debug level:
+        # startup notices and errors still land in LOG_PATH.
+        "--log-level=notice",
         # aria2 quits by itself when we are gone, even after a crash/SIGKILL.
         f"--stop-with-process={parent_pid or os.getpid()}",
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        # Own session: a Ctrl+C in the launching terminal must not hit it.
-        start_new_session=True,
-    )
+    log_file = _open_log(log_path)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file if log_file is not None else subprocess.DEVNULL,
+            stderr=(
+                subprocess.STDOUT
+                if log_file is not None
+                else subprocess.DEVNULL
+            ),
+            # Own session: a Ctrl+C in the launching terminal must not hit it.
+            start_new_session=True,
+        )
+    finally:
+        # The child keeps its own duplicated descriptor; the parent's copy is
+        # no longer needed.
+        if log_file is not None:
+            try:
+                log_file.close()
+            except OSError:
+                pass
     _proc = proc
     _write_pid_file(proc.pid, pid_file)
 

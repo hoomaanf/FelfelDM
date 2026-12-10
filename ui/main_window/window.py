@@ -94,6 +94,12 @@ class MainWindow(
         )
         self._aria2_spawn_attempted = False
         self._aria2_proc = None
+        # --multiple-interface bookkeeping (see Aria2ControlMixin).
+        self._multi_iface_usable: List[str] = []
+        self._multi_iface_problems: list = []
+        self._iface_timer: Optional[QTimer] = None
+        self._iface_down_reported: bool = False
+        self._aria2_fail_key = None
         self._all_downloads: Dict[str, Dict[str, Any]] = {}
         self._current_queue_idx: int = 0
         self._retrying_gids: Set[str] = set()
@@ -233,6 +239,10 @@ class MainWindow(
         self.speed_update_timer = QTimer()
         self.speed_update_timer.timeout.connect(self._update_speed_display)
         self.speed_update_timer.start(300)
+        # Warn (once) if an interface aria2 was bound to disappears.
+        self._start_multi_interface_watch()
+        # Re-create / report the routing rules multi-interface depends on.
+        self._check_multi_interface_routing()
 
         self.splash.update_status("Ready!", 100)
         QApplication.processEvents()

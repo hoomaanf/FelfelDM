@@ -13,6 +13,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtCore import *
 
 from core.data_store import Queue
+from core import net_interfaces, net_routing
 from utils.helpers import get_icon
 from utils.style import make_primary
 from utils.helpers import format_size
@@ -2310,6 +2311,214 @@ class QueueSettingsDialog(QDialog):
         return data
 
 
+class NetworkInterfacesDialog(QDialog):
+    """Pick and order the network interfaces aria2 may bind to.
+
+    aria2 rotates its connections across the list in the given order, so the
+    order matters: the first interface is also the one that carries a download
+    the server serves over a single connection.  The list order is the order
+    written to --multiple-interface.
+    """
+
+    def __init__(self, current: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Network Interfaces")
+        self.setMinimumWidth(520)
+
+        self._initial = net_interfaces.parse_spec(current)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 14)
+
+        info = QLabel(
+            "aria2 splits download connections across the checked interfaces. "
+            "Drag an entry to reorder: the first interface also handles "
+            "downloads a server serves over a single connection (and servers "
+            "on the same router share one internet connection)."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self._list = QListWidget()
+        self._list.setMinimumHeight(180)
+        self._list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self._list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self._list.itemChanged.connect(self._update_hint)
+        self._list.model().rowsMoved.connect(self._update_hint)
+        layout.addWidget(self._list, 1)
+
+        self._hint = QLabel("")
+        self._hint.setWordWrap(True)
+        layout.addWidget(self._hint)
+
+        bottom = QHBoxLayout()
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self._rebuild)
+        bottom.addWidget(refresh_btn)
+
+        up_btn = QPushButton("Move up")
+        up_btn.clicked.connect(lambda: self._move(-1))
+        bottom.addWidget(up_btn)
+
+        down_btn = QPushButton("Move down")
+        down_btn.clicked.connect(lambda: self._move(1))
+        bottom.addWidget(down_btn)
+
+        bottom.addStretch(1)
+
+        btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        btn_box.accepted.connect(self.accept)
+        btn_box.rejected.connect(self.reject)
+        bottom.addWidget(btn_box)
+        layout.addLayout(bottom)
+
+        self._rebuild()
+
+    def selected_spec(self) -> str:
+        return ",".join(self._checked_names())
+
+    def _checked_names(self):
+        names = []
+        for row in range(self._list.count()):
+            item = self._list.item(row)
+            if item.checkState() == Qt.CheckState.Checked:
+                names.append(item.data(Qt.ItemDataRole.UserRole))
+        return names
+
+    def _move(self, delta: int) -> None:
+        row = self._list.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= self._list.count():
+            return
+        item = self._list.takeItem(row)
+        self._list.insertItem(target, item)
+        self._list.setCurrentRow(target)
+        self._update_hint()
+
+    def _rebuild(self, *_args) -> None:
+        # Keep both the checked set *and* its order across Refresh; fall back
+        # to the value the dialog was opened with.
+        previous = self._checked_names() or list(self._initial)
+
+        self._list.blockSignals(True)
+        self._list.clear()
+
+        infos = [
+            info
+            for info in net_interfaces.list_interfaces()
+            if not info.loopback
+        ]
+        known = {info.name: info for info in infos}
+        # Interfaces without their own default route (VPN tunnels, bridges)
+        # cannot carry aggregated traffic.
+        routable = net_routing.default_route_ifaces()
+
+        def status_for(info) -> str:
+            text = net_interfaces.status_text(info)
+            if info.usable and info.name not in routable:
+                text += " · no default route"
+            return text
+
+        # Checked entries first, in their current order.
+        for name in previous:
+            info = known.get(name)
+            if info is None:
+                self._add_item(name, "not found right now", checked=True, enabled=True)
+            else:
+                self._add_item(
+                    info.name, status_for(info), checked=True, enabled=True
+                )
+
+        # Then everything else, alphabetically.
+        for info in infos:
+            if info.name in previous:
+                continue
+            self._add_item(
+                info.name,
+                status_for(info),
+                checked=False,
+                enabled=info.usable,
+            )
+
+        self._list.blockSignals(False)
+
+        if not infos:
+            self._hint.setText("No network interfaces were detected.")
+        self._update_hint()
+
+    def _add_item(self, name: str, status: str, checked: bool, enabled: bool) -> None:
+        item = QListWidgetItem(f"{name}   —   {status}")
+        item.setData(Qt.ItemDataRole.UserRole, name)
+
+        flags = (
+            Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsDragEnabled
+            | Qt.ItemFlag.ItemIsDropEnabled
+        )
+        if enabled:
+            flags |= Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+            item.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+        else:
+            # Unavailable right now (down / no address): not checkable, but a
+            # previously checked entry stays enabled so it can be unchecked.
+            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setForeground(QColor("#7f8c8d"))
+        item.setFlags(flags)
+        self._list.addItem(item)
+
+    def _update_hint(self, *_args) -> None:
+        resolution = net_interfaces.resolve_spec(self.selected_spec())
+        if resolution.problems:
+            details = ", ".join(
+                f"{problem.name} {problem.reason}"
+                for problem in resolution.problems
+            )
+            self._hint.setText("Cannot use: " + details)
+            self._hint.setStyleSheet("color: #e67e22; font-size: 11px;")
+        elif not resolution.usable:
+            self._hint.setText(
+                "Nothing checked: aria2 will use the system default route."
+            )
+            self._hint.setStyleSheet("color: #95a5a6; font-size: 11px;")
+        else:
+            # Interfaces without their own default route (VPN tunnels) can be
+            # selected, but they cannot be aggregated.
+            routable = net_routing.default_route_ifaces()
+            unroutable = [
+                name for name in resolution.usable if name not in routable
+            ]
+            suffix = (
+                " · no default route, cannot be aggregated: "
+                + ", ".join(unroutable)
+                if unroutable
+                else ""
+            )
+            if len(resolution.usable) == 1:
+                self._hint.setText(
+                    "Binding order: "
+                    + " → ".join(resolution.usable)
+                    + " (only one interface: no aggregation)"
+                    + suffix
+                )
+                self._hint.setStyleSheet("color: #95a5a6; font-size: 11px;")
+            else:
+                self._hint.setText(
+                    "Binding order: " + " → ".join(resolution.usable) + suffix
+                )
+                self._hint.setStyleSheet(
+                    "color: #27ae60; font-size: 11px;"
+                    if not unroutable
+                    else "color: #e67e22; font-size: 11px;"
+                )
+
+
 class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(None)
@@ -2400,6 +2609,51 @@ class SettingsDialog(QDialog):
         dl_layout.addRow("Retry Delay:", self.retry_delay)
         dl_layout.addRow("Reset Retries After:", self.retry_reset_after)
         general_layout.addWidget(dl_group)
+
+        net_group = QGroupBox("Network Interfaces")
+        net_layout = QFormLayout(net_group)
+        net_layout.setSpacing(6)
+
+        self.multi_interface = QLineEdit(settings.get("multiple_interface", ""))
+        self.multi_interface.setPlaceholderText("Default route (no aggregation)")
+        self.multi_interface.setToolTip(
+            "Comma-separated interface names, e.g. wlan0,eno1.\n"
+            "aria2 splits download connections across them (link aggregation).\n"
+            "The order matters: the first interface also carries downloads a\n"
+            "server serves over a single connection.\n"
+            "Leave empty to use the system default route.\n\n"
+            "Note: binding to physical interfaces bypasses VPN tunnels unless "
+            "the tunnel interface is selected too."
+        )
+
+        net_select_btn = QPushButton(get_icon("configure"), "Select...")
+        net_select_btn.clicked.connect(self._select_interfaces)
+
+        net_row = QHBoxLayout()
+        net_row.setSpacing(6)
+        net_row.addWidget(self.multi_interface, 1)
+        net_row.addWidget(net_select_btn)
+        net_layout.addRow("Use interfaces:", net_row)
+
+        net_hint = QLabel(
+            "Only helps when the interfaces reach the internet through separate "
+            "links (e.g. Ethernet + phone tethering). Two NICs on the same "
+            "router share one connection. The first interface in the list is "
+            "also used for single-connection downloads. "
+            "Takes effect after restarting FelfelDM."
+        )
+        net_hint.setWordWrap(True)
+        net_hint.setStyleSheet("color: #95a5a6; font-size: 11px;")
+        net_layout.addRow(net_hint)
+
+        self.route_status = QLabel("")
+        self.route_status.setWordWrap(True)
+        self.route_status.setStyleSheet("font-size: 11px;")
+        net_layout.addRow(self.route_status)
+        self.multi_interface.editingFinished.connect(self._update_routing_status)
+        self._update_routing_status()
+
+        general_layout.addWidget(net_group)
 
         cleanup_group = QGroupBox("Cleanup")
         cleanup_layout = QVBoxLayout(cleanup_group)
@@ -2655,6 +2909,65 @@ class SettingsDialog(QDialog):
         )
         dlg.exec()
         self._main_window.store.save()
+
+    def _select_interfaces(self):
+        dlg = NetworkInterfacesDialog(self.multi_interface.text(), self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.multi_interface.setText(dlg.selected_spec())
+            self._update_routing_status()
+
+    def _update_routing_status(self) -> None:
+        """Show whether the policy-routing rules for multi-interface exist."""
+        spec = self.multi_interface.text().strip()
+        if not spec:
+            self.route_status.setText(
+                "Routing rules: none needed — aria2 uses the system default route."
+            )
+            self.route_status.setStyleSheet("color: #95a5a6; font-size: 11px;")
+            return
+
+        usable = net_interfaces.resolve_spec(spec).usable
+        plan = net_routing.build_plan(usable)
+        configured = bool(plan.specs) and net_routing.is_configured(plan.specs)
+        skipped = "; ".join(plan.problems)
+
+        if not plan.specs:
+            self.route_status.setText(
+                "Routing rules: not applicable — none of the selected "
+                "interfaces has an IPv4 default route of its own "
+                "(VPN/tunnel interfaces cannot be aggregated this way)."
+            )
+            self.route_status.setStyleSheet("color: #95a5a6; font-size: 11px;")
+        elif configured and plan.problems:
+            self.route_status.setText(
+                "Routing rules: partial — active for "
+                + ", ".join(s.iface for s in plan.specs)
+                + f"; skipped: {skipped}."
+            )
+            self.route_status.setStyleSheet("color: #e67e22; font-size: 11px;")
+        elif configured:
+            if len(plan.specs) == 1:
+                text = (
+                    "Routing rules: configured ✓ — traffic is forced through "
+                    f"{plan.specs[0].iface}."
+                )
+            else:
+                text = (
+                    "Routing rules: configured ✓ — each interface carries its "
+                    "own connections."
+                )
+            self.route_status.setText(text)
+            self.route_status.setStyleSheet("color: #27ae60; font-size: 11px;")
+        else:
+            text = (
+                "Routing rules: not configured — without them Linux sends every "
+                "connection through one default route (saving will offer to set "
+                "them up)."
+            )
+            if plan.problems:
+                text += f" Skipped: {skipped}."
+            self.route_status.setText(text)
+            self.route_status.setStyleSheet("color: #e67e22; font-size: 11px;")
 
     def _toggle_global_speed(self, checked):
         self.global_speed_spin.setEnabled(checked)
@@ -3009,6 +3322,7 @@ WantedBy=default.target
             "aria2_port": self.port.value(),
             "aria2_secret": self.secret.text(),
             "connections": self.conns.value(),
+            "multiple_interface": self.multi_interface.text().strip(),
             "max_retry_attempts": self.max_retry_attempts.value(),
             "max_tries": self.max_tries.value(),
             "max_concurrent": self.max_concurrent.value(),
@@ -3024,6 +3338,34 @@ WantedBy=default.target
             "sound_path": self.sound_path_edit.text().strip(),
             "disable_ssl_verify": self.disable_ssl_verify.isChecked(),
         }
+
+    def accept(self):
+        """Validate the interface list before saving.
+
+        aria2 refuses to start if any --multiple-interface entry is unknown or
+        has no usable address, so catching it here keeps a bad setting from
+        bricking the next startup.
+        """
+        spec = self.multi_interface.text().strip()
+        resolution = net_interfaces.resolve_spec(spec)
+        if resolution.problems:
+            details = "\n".join(
+                f"• {problem.name}: {problem.reason}"
+                for problem in resolution.problems
+            )
+            QMessageBox.warning(
+                self,
+                "Network Interfaces",
+                "These interfaces cannot be used right now:\n\n"
+                f"{details}\n\n"
+                "Bring them up, remove them from the list, or clear the field "
+                "to use the system default route.",
+            )
+            return
+
+        # Store a normalised list: trimmed, de-duplicated, valid names only.
+        self.multi_interface.setText(",".join(resolution.usable))
+        super().accept()
 
     def _on_startup_toggled(self, checked: bool):
         if checked:
