@@ -596,12 +596,13 @@ Table numbers are `10000 + ifindex` and rule priorities `1000 + ifindex`, so the
 
 #### What the app creates
 
-The rules are applied with `ip rule` / `ip route` by [`utils/net_routing_helper.py`](./utils/net_routing_helper.py), started through `pkexec`. The helper validates every value (interface name, IPv4 address, prefix, table, priority) and refuses an address that is not assigned to that interface. FelfelDM then verifies with `ip route get` that each source really leaves its own interface, and stores what it created in `~/.config/felfelDM/routing_state.json` so it can remove exactly those rules later.
+The rules are applied with `ip rule` / `ip route` by [`utils/net_routing_helper.py`](./utils/net_routing_helper.py), started through `pkexec`. The helper validates every value (interface name, IPv4 address, prefix, table, priority) and refuses an address that is not assigned to that interface. FelfelDM then verifies with `ip route get` that each source really leaves its own interface, and stores what it created in `~/.config/felfelDM/routing_state.json` so it can remove exactly those rules later. It never edits the main routing table, the default route, or firewall rules; if another tool already owns a rule at one of FelfelDM's priorities, the helper refuses to touch it.
 
 #### Removing it / after a reboot
 
 - **Disable or change the selection** and save: FelfelDM removes its rules again.
 - **Kernel rules do not survive a reboot.** Because the state file exists, FelfelDM offers to restore them at startup; accepting asks for the administrator password once.
+- **DHCP address or gateway changes** are detected within 30 seconds (the app warns that the rules are out of date). Save the setting again or restart FelfelDM to refresh them.
 - Selecting a **single** interface with routing enabled forces downloads through it, even when another default route would otherwise win (e.g. "use only Wi-Fi" while a phone tether is connected).
 
 #### Limits and caveats
