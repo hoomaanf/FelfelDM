@@ -203,6 +203,15 @@ def verify_egress(specs: Iterable[RouteSpec], probe: str = _PROBE) -> List[str]:
     return problems
 
 
+def same_specs(left: Iterable[RouteSpec], right: Iterable[RouteSpec]) -> bool:
+    """True when both plans describe exactly the same rules/tables."""
+
+    def key(spec: RouteSpec):
+        return (spec.iface, spec.address, spec.gateway, spec.table, spec.priority)
+
+    return {key(spec) for spec in left} == {key(spec) for spec in right}
+
+
 def load_state() -> List[RouteSpec]:
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:

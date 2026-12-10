@@ -164,9 +164,9 @@ class SettingsDialogsMixin:
                 self._report_skipped_interfaces(plan)
             return
 
-        applied_ifaces = {spec.iface for spec in applied}
-        plan_ifaces = {spec.iface for spec in plan.specs}
-        if applied_ifaces == plan_ifaces and net_routing.is_configured(plan.specs):
+        if net_routing.same_specs(applied, plan.specs) and net_routing.is_configured(
+            plan.specs
+        ):
             # Already set up for this selection; just explain anything that
             # could not be routed (only when the user actually changed it).
             if changed:
@@ -202,7 +202,9 @@ class SettingsDialogsMixin:
             )
             return
 
-        if applied and applied_ifaces != plan_ifaces:
+        # Addresses/gateways may have changed (DHCP): remove the old rules
+        # before adding the new ones so no stale sources stay pinned.
+        if applied and not net_routing.same_specs(applied, plan.specs):
             net_routing.clear_routing(applied)
 
         ok, message = net_routing.apply_routing(plan.specs)

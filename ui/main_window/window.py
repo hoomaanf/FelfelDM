@@ -99,6 +99,7 @@ class MainWindow(
         self._multi_iface_problems: list = []
         self._iface_timer: Optional[QTimer] = None
         self._iface_down_reported: bool = False
+        self._iface_changed_reported: bool = False
         self._aria2_fail_key = None
         self._all_downloads: Dict[str, Dict[str, Any]] = {}
         self._current_queue_idx: int = 0

@@ -54,6 +54,43 @@ def _ip(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return proc
 
 
+def _rule_at(priority: int):
+    """Return (source, table) of the rule at `priority`, or None."""
+    out = _ip("rule", "show", check=False).stdout or ""
+    prefix = f"{priority}:"
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith(prefix):
+            continue
+        source = re.search(r"\bfrom\s+(\S+)", line)
+        table = re.search(r"\b(?:lookup|table)\s+(\d+)", line)
+        return (
+            source.group(1) if source else "",
+            int(table.group(1)) if table else None,
+        )
+    return None
+
+
+def _source_matches(source: str, address) -> bool:
+    return source in (str(address), f"{address}/32")
+
+
+def _table_is_ours(spec: dict) -> bool:
+    """True when every route in the table looks like one we created."""
+    out = _ip("route", "show", "table", str(spec["table"]), check=False).stdout or ""
+    network = str(spec["network"])
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if network in line:
+            continue
+        if "default via" in line and f"dev {spec['iface']}" in line:
+            continue
+        return False
+    return True
+
+
 def _interface_addresses(iface: str) -> set:
     out = _ip("-4", "-o", "addr", "show", "dev", iface, check=False).stdout
     addresses = set()
@@ -134,6 +171,16 @@ def apply_spec(spec: dict) -> None:
     if address not in _interface_addresses(iface):
         _fail(f"{iface}: {address} is not assigned to this interface")
 
+    # Never touch a rule at our priority that belongs to someone else.
+    existing = _rule_at(spec["priority"])
+    if existing is not None:
+        source, table_id = existing
+        if not (_source_matches(source, address) and table_id == spec["table"]):
+            _fail(
+                f"{iface}: rule priority {priority} is already used by another "
+                f"rule ({source or 'unknown'}); refusing to replace it"
+            )
+
     # Idempotent: replace our own rule/table instead of stacking duplicates.
     _ip("rule", "del", "priority", priority, check=False)
 
@@ -179,9 +226,28 @@ def apply_spec(spec: dict) -> None:
 def clear_spec(spec: dict) -> None:
     # Remove by the identifiers we created; the interface/address may be gone
     # (unplugged, DHCP changed), so nothing here depends on them.
-    _ip("rule", "del", "priority", str(spec["priority"]), check=False)
-    _ip("route", "flush", "table", str(spec["table"]), check=False)
-    print(f"cleared: {spec['iface']} table {spec['table']}")
+    existing = _rule_at(spec["priority"])
+    if existing is not None:
+        source, table_id = existing
+        if not (
+            _source_matches(source, spec["address"])
+            and table_id == spec["table"]
+        ):
+            print(
+                f"skipped: priority {spec['priority']} belongs to another "
+                f"rule ({source or 'unknown'})"
+            )
+            return
+        _ip("rule", "del", "priority", str(spec["priority"]), check=False)
+        _ip("route", "flush", "table", str(spec["table"]), check=False)
+        print(f"cleared: {spec['iface']} table {spec['table']}")
+        return
+
+    # No rule at our priority: flush the table only if it contains nothing
+    # but routes that look like ours (e.g. after a manual rule removal).
+    if _table_is_ours(spec):
+        _ip("route", "flush", "table", str(spec["table"]), check=False)
+    print(f"nothing to clear: {spec['iface']} priority {spec['priority']}")
 
 
 def main(argv: list) -> int:

@@ -306,7 +306,7 @@ class Aria2ControlMixin:
             )
             return
 
-        if {s.iface for s in applied} != {s.iface for s in plan.specs}:
+        if not net_routing.same_specs(applied, plan.specs):
             net_routing.clear_routing(applied)
 
         ok, message = net_routing.apply_routing(plan.specs)
@@ -390,6 +390,38 @@ class Aria2ControlMixin:
                     )
                 except Exception:
                     pass
+
+        # DHCP can change an address or gateway without the link ever going
+        # down.  The old rules then match nothing, so aggregation would stop
+        # silently: detect that and say so once.
+        if not missing:
+            plan = net_routing.build_plan(resolution.usable)
+            applied = net_routing.load_state()
+            changed = bool(
+                applied and plan.specs and not net_routing.same_specs(applied, plan.specs)
+            )
+            if changed and not getattr(self, "_iface_changed_reported", False):
+                self._iface_changed_reported = True
+                message = (
+                    "An interface address or gateway changed (for example by "
+                    "DHCP), so the multi-interface routing rules no longer "
+                    "match.\nRestart FelfelDM or re-save Settings → Network "
+                    "Interfaces to apply them again."
+                )
+                print("⚠️ [Routing] " + message.replace("\n", " "))
+                tray = getattr(self, "tray", None)
+                if tray is not None:
+                    try:
+                        tray.showMessage(
+                            "Multi-interface routing out of date",
+                            message,
+                            QSystemTrayIcon.MessageIcon.Warning,
+                            10000,
+                        )
+                    except Exception:
+                        pass
+            elif not changed:
+                self._iface_changed_reported = False
 
     def _stop_own_aria2(self) -> None:
         """Stop the aria2 instance(s) FelfelDM started, and only those.
