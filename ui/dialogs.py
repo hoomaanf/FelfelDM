@@ -372,12 +372,12 @@ class AddDownloadDialog(QDialog):
         select_row.setSpacing(6)
 
         self.select_all_btn = QPushButton("Select All")
-        self.select_all_btn.setFixedHeight(28)
+        self.select_all_btn.setFixedHeight(32)
         self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
         select_row.addWidget(self.select_all_btn)
 
         self.deselect_all_btn = QPushButton("Deselect All")
-        self.deselect_all_btn.setFixedHeight(28)
+        self.deselect_all_btn.setFixedHeight(32)
         self.deselect_all_btn.clicked.connect(lambda: self._set_all_checked(False))
         select_row.addWidget(self.deselect_all_btn)
 
