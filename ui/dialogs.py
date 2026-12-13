@@ -3463,8 +3463,8 @@ class DownloadProgressDialog(QDialog):
         # Status → progress bar color
         if self._is_dark:
             self._progress_colors = {
-                "active": "#89b4fa",
-                "downloading": "#89b4fa",
+                "active": "#0061ff",
+                "downloading": "#0061ff",
                 "waiting": "#a6adc8",
                 "paused": "#f9e2af",
                 "complete": "#4ade80",
