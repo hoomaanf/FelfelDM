@@ -422,11 +422,9 @@ class Handler(BaseHTTPRequestHandler):
     def _launch_video_dialog(self, url):
         """Launch FelfelDM with --video-url so the video dialog opens."""
         try:
-            exe_path = "/usr/local/bin/FelfelDM"
-            if not os.path.exists(exe_path):
-                exe_path = "/usr/bin/FelfelDM"
-            if not os.path.exists(exe_path):
-                exe_path = "FelfelDM"
+            from utils.helpers import get_installed_executable
+
+            exe_path = get_installed_executable()
 
             cmd = [exe_path, "--video-url", url]
             subprocess.Popen(
@@ -442,11 +440,9 @@ class Handler(BaseHTTPRequestHandler):
     def _launch_with_urls(self, urls):
         """Launch FelfelDM with URLs in daemon mode"""
         try:
-            exe_path = "/usr/local/bin/FelfelDM"
-            if not os.path.exists(exe_path):
-                exe_path = "/usr/bin/FelfelDM"
-            if not os.path.exists(exe_path):
-                exe_path = "FelfelDM"
+            from utils.helpers import get_installed_executable
+
+            exe_path = get_installed_executable()
 
             cmd = [exe_path, "--add", *urls]
             subprocess.Popen(

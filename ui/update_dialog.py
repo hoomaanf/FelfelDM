@@ -288,14 +288,21 @@ echo "100% - Done!"
     def _restart_application(self):
         import sys
         import subprocess
+        from utils.helpers import (
+            get_application_dir,
+            get_installed_executable,
+            is_compiled_app,
+        )
 
         print("🔄 [UpdateDialog] Restarting application...")
         try:
             self.close()
-            if getattr(sys, "frozen", False):
-                subprocess.Popen([sys.executable])
+            if is_compiled_app():
+                subprocess.Popen([get_installed_executable()])
             else:
-                subprocess.Popen([sys.executable, "main.py"])
+                subprocess.Popen(
+                    [sys.executable, os.path.join(get_application_dir(), "main.py")]
+                )
             QApplication.quit()
         except Exception as e:
             print(f"❌ [UpdateDialog] Restart failed: {e}")

@@ -28,6 +28,7 @@ fi
 # user's unsaved work.
 echo -e "${YELLOW}🛑 Stopping FelfelDM processes...${NC}"
 for pattern in \
+    "/opt/felfeldm/FelfelDM" \
     "/usr/share/felfeldm/main.py" \
     "/usr/local/share/felfeldm/main.py" \
     "/usr/bin/FelfelDM" \
@@ -38,6 +39,7 @@ done
 # SIGTERM first; only force-kill FelfelDM's own aria2 if it lingers.
 sleep 1
 for pattern in \
+    "/opt/felfeldm/FelfelDM" \
     "/usr/share/felfeldm/main.py" \
     "/usr/local/share/felfeldm/main.py" \
     "/usr/bin/FelfelDM" \
@@ -97,15 +99,13 @@ echo ""
 echo -e "${YELLOW}🗑️  Removing application files...${NC}"
 
 # Main application directory
+sudo rm -rf /opt/felfeldm
 sudo rm -rf /usr/share/felfeldm
 sudo rm -rf /usr/local/share/felfeldm
 sudo rm -rf ~/.local/share/felfeldm
 
 # Licence text installed by install.sh
 sudo rm -rf /usr/share/licenses/felfeldm
-
-# Any other possible locations
-sudo rm -rf /opt/felfeldm
 
 echo -e "${GREEN}✅ Application files removed${NC}"
 echo ""

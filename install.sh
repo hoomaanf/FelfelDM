@@ -8,7 +8,7 @@ RED='\033[0;31m'
 NC='\033[0m'
 
 APP_NAME="FelfelDM"
-INSTALL_DIR="/usr/share/felfeldm"
+INSTALL_DIR="/opt/felfeldm"
 REPO_URL="https://github.com/hoomaanf/FelfelDM.git"
 
 echo -e "${BLUE}"
@@ -16,6 +16,14 @@ echo "=================================================="
 echo "        $APP_NAME Installer"
 echo "=================================================="
 echo -e "${NC}"
+
+# ============================================
+# If started through sudo, drop back to the invoking user so the build runs
+# as a normal user (root-owned build artifacts break later updates).
+# ============================================
+if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    exec sudo -u "$SUDO_USER" -H bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
+fi
 
 # ============================================
 # Check root
@@ -62,7 +70,7 @@ if [ -f "$SCRIPT_DIR/main.py" ]; then
     SOURCE_DIR="$SCRIPT_DIR"
 else
     echo -e "${YELLOW}⚠ Local files not found. Cloning from GitHub...${NC}"
-    
+
     if ! command -v git &> /dev/null; then
         echo -e "${RED}❌ git not found. Installing...${NC}"
         case "$DISTRO" in
@@ -74,7 +82,7 @@ else
             *) echo -e "${RED}Please install git manually${NC}"; exit 1 ;;
         esac
     fi
-    
+
     TEMP_DIR=$(mktemp -d)
     echo -e "${YELLOW}📥 Cloning repository...${NC}"
     git clone --depth 1 "$REPO_URL" "$TEMP_DIR"
@@ -82,7 +90,7 @@ else
 fi
 
 # ============================================
-# Install dependencies
+# Install dependencies (runtime + build tools)
 # ============================================
 echo -e "${YELLOW}📦 Installing dependencies...${NC}"
 echo ""
@@ -93,91 +101,102 @@ case "$DISTRO" in
         $SUDO pacman -Sy --needed \
             python \
             python-pip \
-            python-pyqt6 \
+            gcc \
+            patchelf \
             aria2 \
             git \
             papirus-icon-theme \
             yt-dlp \
             --noconfirm
         ;;
-        
+
     debian)
         echo -e "${GREEN}Installing with apt...${NC}"
         $SUDO apt update
         $SUDO apt install -y \
             python3 \
+            python3-venv \
+            python3-dev \
             python3-pip \
-            python3-pyqt6 \
+            gcc \
+            patchelf \
             aria2 \
             git \
             papirus-icon-theme \
             yt-dlp
         ;;
-        
+
     fedora)
         echo -e "${GREEN}Installing with dnf...${NC}"
-        
+
         echo -e "${YELLOW}Enabling RPM Fusion for extra packages...${NC}"
         $SUDO dnf install -y \
             https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
             https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm 2>/dev/null || true
-        
+
         $SUDO dnf install -y \
             python3 \
+            python3-devel \
             python3-pip \
-            python3-pyqt6 \
-            python3-pyqt6-devel \
+            gcc \
+            patchelf \
             aria2 \
             git \
             yt-dlp || true
-        
+
         # Papirus icon theme for Fedora - try different package names
         if ! rpm -q papirus-icon-theme &> /dev/null; then
             echo -e "${YELLOW}⚠ Installing papirus-icon-theme...${NC}"
             $SUDO dnf install -y papirus-icon-theme 2>/dev/null || \
-            $SUDO dnf install -y papirus-icon-theme 2>/dev/null || \
             echo -e "${YELLOW}⚠ papirus-icon-theme not available via dnf${NC}"
         fi
         ;;
-        
+
     rhel)
         echo -e "${GREEN}Installing with yum...${NC}"
         $SUDO yum install -y \
             python3 \
+            python3-devel \
             python3-pip \
+            gcc \
+            patchelf \
             aria2 \
             git
         echo -e "${YELLOW}⚠ papirus-icon-theme not available${NC}"
         echo -e "${YELLOW}⚠ yt-dlp not available, installing via pip${NC}"
         ;;
-        
+
     opensuse)
         echo -e "${GREEN}Installing with zypper...${NC}"
         $SUDO zypper install -y \
             python3 \
+            python3-devel \
             python3-pip \
-            python3-qt6 \
+            gcc \
+            patchelf \
             aria2 \
             git \
             yt-dlp || true
         ;;
-        
+
     alpine)
         echo -e "${GREEN}Installing with apk...${NC}"
         $SUDO apk add \
             python3 \
+            python3-dev \
             py3-pip \
-            py3-pyqt6 \
+            gcc \
+            patchelf \
             aria2 \
             git \
             yt-dlp || true
         ;;
-        
+
     *)
         echo -e "${RED}❌ No supported package manager found!${NC}"
         echo "Please install dependencies manually:"
-        echo "  - Python 3.10+"
-        echo "  - PyQt6"
+        echo "  - Python 3.10+ (with venv and development headers)"
+        echo "  - gcc, patchelf"
         echo "  - aria2"
         echo "  - git"
         echo "  - yt-dlp"
@@ -186,105 +205,86 @@ case "$DISTRO" in
 esac
 
 # ============================================
-# Install required pip packages
+# Make sure yt-dlp is available on PATH
 # ============================================
-echo -e "${YELLOW}📦 Installing pip packages...${NC}"
-
-PIP_PACKAGES="requests keyring platformdirs packaging"
-
-for pkg in $PIP_PACKAGES; do
-    if ! python3 -c "import $pkg" >/dev/null 2>&1; then
-        echo "Installing $pkg..."
-        # Try different installation methods
-        if [ "$DISTRO" = "arch" ]; then
-            pip3 install --break-system-packages "$pkg" 2>/dev/null || \
-            pip3 install --user "$pkg" 2>/dev/null || \
-            $SUDO pip3 install "$pkg" 2>/dev/null || \
-            echo -e "${YELLOW}⚠ Could not install $pkg${NC}"
-        else
-            pip3 install --user "$pkg" 2>/dev/null || \
-            $SUDO pip3 install "$pkg" 2>/dev/null || \
-            echo -e "${YELLOW}⚠ Could not install $pkg${NC}"
-        fi
-    else
-        echo -e "${GREEN}✓ $pkg already installed${NC}"
-    fi
-done
+if ! command -v yt-dlp >/dev/null 2>&1; then
+    echo -e "${YELLOW}📦 Installing yt-dlp...${NC}"
+    pip3 install --break-system-packages yt-dlp 2>/dev/null || \
+    pip3 install --user yt-dlp 2>/dev/null || \
+    $SUDO pip3 install yt-dlp 2>/dev/null || \
+    echo -e "${YELLOW}⚠ Could not install yt-dlp${NC}"
+fi
 
 # ============================================
-# Install application
+# Build standalone application with Nuitka
 # ============================================
 echo ""
-echo -e "${GREEN}📁 Installing application...${NC}"
+echo -e "${GREEN}🔨 Building application from source with Nuitka...${NC}"
+echo -e "${YELLOW}(This can take several minutes on the first build)${NC}"
+echo ""
 
-$SUDO rm -rf "$INSTALL_DIR"
-$SUDO mkdir -p "$INSTALL_DIR"
+BUILD_OUT="$SOURCE_DIR/build"
+if ! bash "$SOURCE_DIR/build.sh" --output-dir "$BUILD_OUT"; then
+    echo -e "${RED}❌ Build failed!${NC}" >&2
+    exit 1
+fi
 
-# Copy all necessary files.
-# Each directory is checked explicitly: hiding cp failures behind
-# `|| true` (as before) meant a partial copy still printed a success
-# banner, and the app then failed at import with a confusing traceback.
-for src_dir in core ui utils logo FelfelDM-extension; do
-    if [ ! -d "$SOURCE_DIR/$src_dir" ]; then
-        echo -e "${RED}❌ Missing required directory: $src_dir${NC}" >&2
-        exit 1
-    fi
-    if ! $SUDO cp -r "$SOURCE_DIR/$src_dir" "$INSTALL_DIR/"; then
-        echo -e "${RED}❌ Failed to copy $src_dir${NC}" >&2
-        exit 1
-    fi
+EXE_PATH="$(find "$BUILD_OUT" -maxdepth 4 -type f -name 'FelfelDM' -perm -u+x | head -n 1)"
+if [ -z "$EXE_PATH" ]; then
+    echo -e "${RED}❌ Built executable not found in $BUILD_OUT${NC}" >&2
+    exit 1
+fi
+DIST_ROOT="$(dirname "$EXE_PATH")"
+echo -e "${GREEN}✓ Build complete: $EXE_PATH${NC}"
+
+# ============================================
+# Stop running instances of the old install
+# ============================================
+SERVICE_WAS_ACTIVE=0
+if systemctl --user is-active --quiet felfeldm.service 2>/dev/null; then
+    SERVICE_WAS_ACTIVE=1
+    systemctl --user stop felfeldm.service 2>/dev/null || true
+fi
+for pattern in "/usr/share/felfeldm/main.py" "/opt/felfeldm/FelfelDM"; do
+    pkill -f "$pattern" 2>/dev/null || true
 done
 
-# Copy main files
-[ -f "$SOURCE_DIR/main.py" ] && $SUDO cp "$SOURCE_DIR/main.py" "$INSTALL_DIR"
-[ -f "$SOURCE_DIR/README.md" ] && $SUDO cp "$SOURCE_DIR/README.md" "$INSTALL_DIR"
-[ -f "$SOURCE_DIR/requirements.txt" ] && $SUDO cp "$SOURCE_DIR/requirements.txt" "$INSTALL_DIR"
+# ============================================
+# Install application into /opt/felfeldm
+# ============================================
+echo ""
+echo -e "${GREEN}📁 Installing application to $INSTALL_DIR...${NC}"
 
-# Licence text: ship it next to the app and in the standard
-# /usr/share/licenses/ location, matching what PKGBUILD installs.
-[ -f "$SOURCE_DIR/LICENSE" ] && $SUDO cp "$SOURCE_DIR/LICENSE" "$INSTALL_DIR"
+$SUDO rm -rf "$INSTALL_DIR" /usr/share/felfeldm
+$SUDO mkdir -p "$INSTALL_DIR"
+$SUDO cp -a "$DIST_ROOT/." "$INSTALL_DIR/"
+$SUDO chown -R root:root "$INSTALL_DIR"
+$SUDO chmod -R a+rX "$INSTALL_DIR"
+
 if [ -f "$SOURCE_DIR/LICENSE" ]; then
     $SUDO mkdir -p /usr/share/licenses/felfeldm
     $SUDO cp "$SOURCE_DIR/LICENSE" /usr/share/licenses/felfeldm/LICENSE
 fi
 
-# Create __init__.py if needed
-if [ ! -f "$INSTALL_DIR/core/__init__.py" ]; then
-    $SUDO touch "$INSTALL_DIR/core/__init__.py"
-fi
-if [ ! -f "$INSTALL_DIR/ui/__init__.py" ]; then
-    $SUDO touch "$INSTALL_DIR/ui/__init__.py"
-fi
-if [ ! -f "$INSTALL_DIR/utils/__init__.py" ]; then
-    $SUDO touch "$INSTALL_DIR/utils/__init__.py"
-fi
-
 # ============================================
-# Create launcher
+# Create launcher symlinks
 # ============================================
-cat <<'EOF' | $SUDO tee /usr/local/bin/FelfelDM >/dev/null
-#!/bin/sh
-exec python3 /usr/share/felfeldm/main.py "$@"
-EOF
-
-$SUDO chmod +x /usr/local/bin/FelfelDM
+$SUDO ln -sfn "$INSTALL_DIR/FelfelDM" /usr/local/bin/FelfelDM
+$SUDO ln -sfn "$INSTALL_DIR/FelfelDM" /usr/bin/FelfelDM
 
 # ============================================
 # Install icons
 # ============================================
 echo -e "${YELLOW}🎨 Installing icons...${NC}"
 
-$SUDO mkdir -p /usr/share/icons/hicolor/{256x256,128x128,64x64,48x48,32x32,16x16}/apps
-$SUDO mkdir -p /usr/share/pixmaps
-
-if [ -f "$SOURCE_DIR/logo/icon512.png" ]; then
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/256x256/apps/felfeldm.png
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/128x128/apps/felfeldm.png 2>/dev/null || true
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/64x64/apps/felfeldm.png 2>/dev/null || true
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/48x48/apps/felfeldm.png 2>/dev/null || true
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/32x32/apps/felfeldm.png 2>/dev/null || true
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/icons/hicolor/16x16/apps/felfeldm.png 2>/dev/null || true
-    $SUDO cp "$SOURCE_DIR/logo/icon512.png" /usr/share/pixmaps/felfeldm.png
+ICON_SRC="$SOURCE_DIR/logo/icon512.png"
+if [ -f "$ICON_SRC" ]; then
+    for size in 16 32 48 64 128 256 512; do
+        $SUDO mkdir -p "/usr/share/icons/hicolor/${size}x${size}/apps"
+        $SUDO cp "$ICON_SRC" "/usr/share/icons/hicolor/${size}x${size}/apps/felfeldm.png"
+    done
+    $SUDO mkdir -p /usr/share/pixmaps
+    $SUDO cp "$ICON_SRC" /usr/share/pixmaps/felfeldm.png
     echo -e "${GREEN}✓ Icons installed${NC}"
 else
     echo -e "${YELLOW}⚠ Icon file not found${NC}"
@@ -301,16 +301,17 @@ Version=1.0
 Type=Application
 Name=FelfelDM
 Comment=Modern Download Manager
-Exec=FelfelDM
+Exec=/usr/local/bin/FelfelDM
 Icon=felfeldm
 Terminal=false
 Categories=Network;Utility;
 MimeType=x-scheme-handler/magnet;
-StartupWMClass=FelfelDM
+StartupWMClass=felfeldm
+StartupNotify=true
 EOF
 
 # ============================================
-# Update caches
+# Update system caches
 # ============================================
 echo -e "${YELLOW}🔄 Updating system caches...${NC}"
 
@@ -323,9 +324,24 @@ if command -v gtk-update-icon-cache >/dev/null; then
 fi
 
 # ============================================
-# Cleanup
+# Update existing user service paths (if the app created one before)
 # ============================================
-if [ -d "$TEMP_DIR" ] && [ "$SOURCE_DIR" = "$TEMP_DIR" ]; then
+SERVICE_FILE="$HOME/.config/systemd/user/felfeldm.service"
+if [ -f "$SERVICE_FILE" ]; then
+    sed -i \
+        -e "s|^ExecStart=.*|ExecStart=$INSTALL_DIR/FelfelDM --daemon|" \
+        -e "s|^WorkingDirectory=.*|WorkingDirectory=$INSTALL_DIR|" \
+        "$SERVICE_FILE"
+    systemctl --user daemon-reload 2>/dev/null || true
+    if [ "$SERVICE_WAS_ACTIVE" = "1" ]; then
+        systemctl --user start felfeldm.service 2>/dev/null || true
+    fi
+fi
+
+# ============================================
+# Cleanup temporary clone
+# ============================================
+if [ -d "${TEMP_DIR:-}" ] && [ "$SOURCE_DIR" = "${TEMP_DIR:-}" ]; then
     rm -rf "$TEMP_DIR"
     echo -e "${GREEN}✓ Cleaned up temporary files${NC}"
 fi

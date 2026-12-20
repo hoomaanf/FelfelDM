@@ -1235,6 +1235,76 @@ def build_palette(tokens: dict) -> QPalette:
     return p
 
 
+def _icon_search_dirs():
+    dirs = [
+        os.path.expanduser("~/.local/share/icons"),
+        os.path.expanduser("~/.icons"),
+    ]
+    for base in os.environ.get("XDG_DATA_DIRS", "").split(":"):
+        if base:
+            dirs.append(os.path.join(base, "icons"))
+    dirs.extend(["/usr/local/share/icons", "/usr/share/icons"])
+    return dirs
+
+
+def _refresh_icon_search_paths():
+    """Make system icon themes visible to the bundled Qt.
+
+    The Qt build inside the standalone bundle only searches ``:/icons`` unless
+    the system icon directories are added explicitly (XDG_DATA_DIRS is often
+    empty on Hyprland), which made every QIcon.fromTheme() call return a null
+    icon.
+    """
+    paths = list(QIcon.themeSearchPaths())
+    for directory in _icon_search_dirs():
+        if os.path.isdir(directory) and directory not in paths:
+            paths.append(directory)
+    try:
+        QIcon.setThemeSearchPaths(paths)
+    except Exception:
+        pass
+
+
+def _icon_theme_exists(name):
+    if not name or name == "hicolor":
+        return False
+    for base in _icon_search_dirs():
+        if os.path.isfile(os.path.join(base, name, "index.theme")):
+            return True
+    return False
+
+
+def setup_icon_theme():
+    """Select the desktop's configured icon theme before widgets are built."""
+    _refresh_icon_search_paths()
+
+    configured = ""
+    try:
+        result = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.interface", "icon-theme"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        if result.returncode == 0:
+            configured = result.stdout.strip().strip("'")
+    except Exception:
+        pass
+
+    if _icon_theme_exists(configured):
+        QIcon.setThemeName(configured)
+        return configured
+
+    current = QIcon.themeName()
+    if _icon_theme_exists(current):
+        return current
+    for candidate in ("Papirus-Dark", "breeze-dark", "Adwaita", "hicolor"):
+        if candidate == "hicolor" or _icon_theme_exists(candidate):
+            QIcon.setThemeName(candidate)
+            return candidate
+    return current
+
+
 def setup_style(app, theme="auto"):
     """Setup application style with theme support
     theme: 'auto', 'dark', 'light'
@@ -1247,13 +1317,18 @@ def setup_style(app, theme="auto"):
         is_dark = theme == "dark"
         print(f"🎨 Theme set to: {'Dark' if is_dark else 'Light'}")
 
-    # Icon theme (unchanged behaviour)
+    # Icon theme
+    _refresh_icon_search_paths()
     wanted, fallback = (
         ("Papirus-Dark", "breeze-dark") if is_dark else ("Papirus-Light", "breeze")
     )
     try:
-        result = subprocess.run(["fc-match", wanted], capture_output=True, timeout=1)
-        QIcon.setThemeName(wanted if result.returncode == 0 else fallback)
+        if _icon_theme_exists(wanted):
+            QIcon.setThemeName(wanted)
+        elif _icon_theme_exists(fallback):
+            QIcon.setThemeName(fallback)
+        elif not _icon_theme_exists(QIcon.themeName()):
+            QIcon.setThemeName("hicolor")
     except Exception:
         QIcon.setThemeName(fallback)
 

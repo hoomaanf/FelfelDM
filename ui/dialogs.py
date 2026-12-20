@@ -14,7 +14,13 @@ from PyQt6.QtCore import *
 
 from core.data_store import Queue
 from core import net_interfaces, net_routing
-from utils.helpers import get_icon
+from utils.helpers import (
+    get_icon,
+    get_application_dir,
+    get_installed_executable,
+    get_resource_path,
+    is_compiled_app,
+)
 from utils.style import make_primary
 from utils.helpers import format_size
 from datetime import time as dtime
@@ -3115,17 +3121,18 @@ class SettingsDialog(QDialog):
 
     def _install_service_async(self):
         try:
-            result = subprocess.run(
-                ["which", "FelfelDM"], capture_output=True, text=True
-            )
-            exe_path = (
-                result.stdout.strip() if result.returncode == 0 else "/usr/bin/FelfelDM"
-            )
-
+            exe_path = get_installed_executable()
             if not os.path.exists(exe_path):
                 exe_path = "/usr/local/bin/FelfelDM"
             if not os.path.exists(exe_path):
                 exe_path = "/usr/bin/FelfelDM"
+
+            if is_compiled_app():
+                exec_start = exe_path
+            elif os.path.basename(exe_path).startswith("python"):
+                exec_start = f"{exe_path} {os.path.join(get_application_dir(), 'main.py')}"
+            else:
+                exec_start = exe_path
 
             self._free_port(8765)
 
@@ -3138,11 +3145,11 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart={exe_path} --daemon
+ExecStart={exec_start} --daemon
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=3
-WorkingDirectory=/usr/share/felfeldm
+WorkingDirectory={get_application_dir()}
 StandardOutput=journal
 StandardError=journal
 KillMode=process
@@ -3382,25 +3389,31 @@ WantedBy=default.target
 
     def _add_to_startup(self):
         try:
-            app_path = os.path.abspath("main.py")
             desktop_file = os.path.expanduser("~/.config/autostart/felfeldm.desktop")
 
             os.makedirs(os.path.dirname(desktop_file), exist_ok=True)
 
-            icon_path = os.path.abspath("logo/icon512.png")
+            if is_compiled_app():
+                exec_cmd = get_installed_executable()
+            else:
+                exec_cmd = (
+                    f"python3 {os.path.join(get_application_dir(), 'main.py')}"
+                )
+
+            icon_path = get_resource_path("logo/icon512.png")
             if not os.path.exists(icon_path):
-                icon_path = "/usr/share/icons/hicolor/512x512/apps/felfeldm.png"
+                icon_path = "felfeldm"
 
             content = f"""[Desktop Entry]
-    Type=Application
-    Name=FelfelDM
-    Comment=Download Manager
-    Exec=python3 {app_path}
-    Icon={icon_path}
-    Terminal=false
-    Hidden=false
-    X-GNOME-Autostart-enabled=true
-    """
+Type=Application
+Name=FelfelDM
+Comment=Download Manager
+Exec={exec_cmd}
+Icon={icon_path}
+Terminal=false
+Hidden=false
+X-GNOME-Autostart-enabled=true
+"""
             with open(desktop_file, "w") as f:
                 f.write(content)
 

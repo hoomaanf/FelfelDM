@@ -14,11 +14,12 @@ import shutil
 import glob
 
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QGuiApplication, QIcon
 from PyQt6.QtCore import Qt, QTimer, QCoreApplication
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from ui.main_window.window import MainWindow
-from utils.style import setup_style, CustomProxyStyle
+from utils.helpers import get_resource_path
+from utils.style import setup_style, setup_icon_theme, CustomProxyStyle
 from utils.logger import setup_logging
 
 setup_logging()
@@ -262,7 +263,13 @@ def main():
         os.environ.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
     os.environ.setdefault("QT_QPA_PLATFORMTHEME", "kde")
 
+    # Match the installed desktop entry (felfeldm.desktop) so Wayland
+    # compositors/docks resolve the right icon and application entry.
+    QCoreApplication.setApplicationName("FelfelDM")
+    QGuiApplication.setDesktopFileName("felfeldm")
+
     app = QApplication(sys.argv)
+    setup_icon_theme()
 
     # ===== Single Instance Check =====
     socket = QLocalSocket()
@@ -291,14 +298,9 @@ def main():
 
     local_server.newConnection.connect(on_new_connection)
 
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.dirname(os.path.abspath(__file__))
-
     # Icon
     icon_paths = [
-        os.path.join(base_path, "logo/icon512.png"),
+        get_resource_path("logo/icon512.png"),
     ]
     icon_set = False
     for path in icon_paths:

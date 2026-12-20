@@ -251,8 +251,11 @@ def clear_state() -> None:
 
 
 def helper_path() -> str:
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, "utils", "net_routing_helper.py")
+    # Works both from a source checkout and from the compiled bundle, where
+    # the helper is installed next to the executable.
+    from utils.helpers import get_resource_path
+
+    return get_resource_path(os.path.join("utils", "net_routing_helper.py"))
 
 
 def _run_helper(action: str, specs: Iterable[RouteSpec]) -> Tuple[bool, str]:

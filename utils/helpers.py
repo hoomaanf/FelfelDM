@@ -5,6 +5,7 @@ import subprocess
 from PyQt6.QtGui import QIcon
 import sys
 import os
+import shutil
 
 
 def format_size(b):
@@ -262,13 +263,55 @@ def get_icon(name, fallback=None):
     return icon
 
 
-def get_resource_path(relative_path):
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def is_compiled_app() -> bool:
+    """True when running from a built bundle (PyInstaller or Nuitka)."""
+    return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
-    return os.path.join(base_path, relative_path)
+
+def get_application_dir() -> str:
+    """Directory holding the bundled resources (logo, helper scripts, ...).
+
+    - PyInstaller: sys._MEIPASS
+    - Nuitka standalone: the directory of the compiled executable, resolved
+      through symlinks such as /usr/local/bin/FelfelDM -> /opt/felfeldm/FelfelDM
+    - Source checkout: the repository root
+    """
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    if is_compiled_app():
+        candidates = [sys.executable]
+        if sys.argv and sys.argv[0]:
+            candidates.append(sys.argv[0])
+        for candidate in candidates:
+            if not candidate:
+                continue
+            resolved = shutil.which(candidate) or candidate
+            resolved = os.path.realpath(resolved)
+            if os.path.isfile(resolved):
+                return os.path.dirname(resolved)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def get_resource_path(relative_path):
+    return os.path.join(get_application_dir(), relative_path)
+
+
+def get_installed_executable() -> str:
+    """Best command for launching FelfelDM as a separate process."""
+    if is_compiled_app():
+        exe = os.path.realpath(sys.executable) if sys.executable else ""
+        if not exe or not os.path.isfile(exe):
+            exe = os.path.realpath(sys.argv[0])
+        return exe
+    for candidate in (
+        shutil.which("FelfelDM"),
+        "/opt/felfeldm/FelfelDM",
+        "/usr/local/bin/FelfelDM",
+        "/usr/bin/FelfelDM",
+    ):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return sys.executable
 
 
 def get_error_reason(error_msg: str) -> str:
