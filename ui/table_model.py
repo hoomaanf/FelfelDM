@@ -7,6 +7,7 @@ from utils.helpers import (
     format_eta,
     get_category_from_filename,
     get_icon,
+    get_torrent_icon,
 )
 from core.error_classifier import summarize, summarize_detailed
 
@@ -28,7 +29,7 @@ CATEGORY_ICON_NAMES = {
     "🔤 Font": "font-x-generic",
     "🗄️ Database": "application-x-sqlite2",
     "💿 Disk": "drive-harddisk",
-    "🧲 Torrent": "application-x-bittorrent",
+    "🧲 Torrent": "network-workgroup-symbolic",
     "📝 Subtitle": "text-x-generic-template",
     "📋 Playlist": "audio-x-playlist",
     "📁 Other": "folder",
@@ -267,7 +268,7 @@ class DownloadTableModel(QAbstractTableModel):
 
     def _display_speed(self, row, download_type, status):
         if status == "paused":
-            return "—"
+            return "0 B/s"
 
         if download_type == "video":
             speed_str = row.get("speed", "")
@@ -407,8 +408,14 @@ class DownloadTableModel(QAbstractTableModel):
                     category = get_category_from_filename(name)
             key = category
 
+        if key == "🧲 Torrent":
+            icon = get_torrent_icon()
+            if not icon.isNull():
+                return icon
+
         icon_name = CATEGORY_ICON_NAMES.get(key, "folder")
-        icon = get_icon(icon_name)
+        tint = "text" if icon_name.endswith("-symbolic") else None
+        icon = get_icon(icon_name, tint=tint)
         if icon.isNull():
             icon = get_icon("folder")
         return icon

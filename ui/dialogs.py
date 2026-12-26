@@ -22,11 +22,22 @@ from utils.helpers import (
     is_compiled_app,
 )
 from utils.style import make_primary
-from utils.helpers import format_size
+from utils.helpers import (
+    display_name_for_url,
+    format_size,
+    is_torrent_source,
+    torrent_uri_for_path,
+)
 from datetime import time as dtime
 from core.size_fetcher_worker import SizeFetcherWorker
 from core.error_classifier import summarize_detailed
-from ui.widgets import StripedProgressBar
+from ui.widgets import (
+    StripedProgressBar,
+    WrappingLabel,
+    configure_fixed_download_dialog,
+    make_scrollable_tab,
+    make_wrapping_label,
+)
 
 # ═══════════════════════════════════════════════════════════════════
 # Base / reusable widgets
@@ -178,8 +189,7 @@ class AddDownloadDialog(QDialog):
         self._main_window = parent
 
         self.setWindowTitle("Add Download")
-        self.setMinimumWidth(560)
-        self.setSizeGripEnabled(True)
+        configure_fixed_download_dialog(self, 560, 460)
 
         self.queues = queues
         self.default_queue = default_queue
@@ -278,7 +288,9 @@ class AddDownloadDialog(QDialog):
 
         self.url_edit = QTextEdit()
         self.url_edit.setPlaceholderText(
-            "Enter URLs (one per line)...\n\nTip: Paste multiple URLs at once."
+            "Enter URLs (one per line)...\n\n"
+            "Supports http(s), ftp, magnet: links and .torrent file paths.\n"
+            "Tip: Paste multiple URLs at once."
         )
         self.url_edit.setMinimumHeight(70)
         self.url_edit.setMaximumHeight(110)
@@ -290,7 +302,9 @@ class AddDownloadDialog(QDialog):
         url_btn_row.setSpacing(6)
 
         self.import_btn = QPushButton(get_icon("document-open"), " Import")
-        self.import_btn.setToolTip("Import URLs from a text file")
+        self.import_btn.setToolTip(
+            "Import URLs from a text file or add a .torrent file"
+        )
         self.import_btn.clicked.connect(self._import_from_txt)
         url_btn_row.addWidget(self.import_btn)
 
@@ -341,8 +355,8 @@ class AddDownloadDialog(QDialog):
         self.rule_banner_icon.setStyleSheet("font-size: 14px;")
         banner_layout.addWidget(self.rule_banner_icon)
 
-        self.rule_banner_label = QLabel("")
-        self.rule_banner_label.setWordWrap(True)
+        self.rule_banner_label = WrappingLabel("")
+        make_wrapping_label(self.rule_banner_label)
         self.rule_banner_label.setStyleSheet(
             "color: #89b4fa; font-size: 11px; font-weight: 500;"
         )
@@ -418,15 +432,15 @@ class AddDownloadDialog(QDialog):
 
         basic_layout.addLayout(queue_row)
 
-        self.queue_hint = QLabel("Downloads start immediately — no queue, no waiting.")
-        self.queue_hint.setWordWrap(True)
+        self.queue_hint = WrappingLabel("Downloads start immediately — no queue, no waiting.")
+        make_wrapping_label(self.queue_hint)
         self.queue_hint.setStyleSheet(
             "color: #95a5a6; font-size: 10px; padding-left: 68px;"
         )
         basic_layout.addWidget(self.queue_hint)
 
-        self.queue_help_label = QLabel("")
-        self.queue_help_label.setWordWrap(True)
+        self.queue_help_label = WrappingLabel("")
+        make_wrapping_label(self.queue_help_label)
         self.queue_help_label.setStyleSheet(
             "color: #f39c12; font-size: 10px; padding-left: 68px;"
         )
@@ -454,7 +468,7 @@ class AddDownloadDialog(QDialog):
         basic_layout.addLayout(save_row)
         basic_layout.addStretch()
 
-        self.tabs.addTab(basic_tab, "Basic")
+        self.tabs.addTab(make_scrollable_tab(basic_tab), "Basic")
 
         # ─────────────────────────────────────────────────────────
         # TAB 2: Options
@@ -562,14 +576,14 @@ class AddDownloadDialog(QDialog):
         proxy_btn_row.addStretch()
         options_layout.addLayout(proxy_btn_row)
 
-        self.proxy_status_label = QLabel("")
-        self.proxy_status_label.setWordWrap(True)
+        self.proxy_status_label = WrappingLabel("")
+        make_wrapping_label(self.proxy_status_label)
         self.proxy_status_label.setStyleSheet("font-size: 11px; padding: 2px;")
         options_layout.addWidget(self.proxy_status_label)
 
         options_layout.addStretch()
 
-        self.tabs.addTab(options_tab, "Options")
+        self.tabs.addTab(make_scrollable_tab(options_tab), "Options")
 
         # ═══════════════════════════════════════════════════════════
         # Buttons (outside the tabs, always visible)
@@ -642,9 +656,7 @@ class AddDownloadDialog(QDialog):
         return urls
 
     def _extract_filename(self, url: str) -> str:
-        raw = url.split("/")[-1]
-        clean = raw.split("?")[0] if "?" in raw else raw
-        return clean if clean else "Unknown"
+        return display_name_for_url(url) or "Unknown"
 
     # ─────────────────────────────────────────────────────────────
     # Fetch sizes
@@ -667,18 +679,44 @@ class AddDownloadDialog(QDialog):
         self._populate_table(urls)
         self._update_rule_banner(urls)
 
+        # BitTorrent/magnet sources have no HTTP size to probe: mark them
+        # as torrent rows and only fetch the remaining HTTP/FTP URLs.
+        fetch_urls = []
+        for url in urls:
+            if is_torrent_source(url):
+                row = self._url_to_row.get(url)
+                self._url_to_status[url] = "torrent"
+                self._url_to_size[url] = None
+                if row is not None:
+                    size_item = self.table.item(row, 2)
+                    if size_item is not None:
+                        size_item.setText("Torrent")
+                    status_item = self.table.item(row, 3)
+                    if status_item is not None:
+                        status_item.setText("🧲 BitTorrent")
+                        status_item.setForeground(QColor("#cba6f7"))
+            else:
+                fetch_urls.append(url)
+
         show_table = len(urls) > 1
         self.files_container.setVisible(show_table)
+        self._update_total()
 
-        self._show_fetch_chip(f"🔄  0/{len(urls)}", "#89b4fa")
+        if not fetch_urls:
+            self.fetch_btn.setEnabled(True)
+            self.fetch_btn.setText(" Fetch sizes")
+            self._show_fetch_chip("🧲 Torrent", "#cba6f7")
+            QTimer.singleShot(1800, self._hide_fetch_chip)
+            return
+
+        self._show_fetch_chip(f"🔄  0/{len(fetch_urls)}", "#89b4fa")
 
         self.fetch_btn.setEnabled(False)
         self.fetch_btn.setText("Fetching…")
 
         proxy = self._get_proxy_dict_for_fetch()
 
-        self.fetch_btn.setEnabled(False)
-        self._fetcher = SizeFetcherWorker(urls, proxy=proxy)
+        self._fetcher = SizeFetcherWorker(fetch_urls, proxy=proxy)
         self._fetcher.size_fetched.connect(self._on_size_fetched)
         self._fetcher.fetch_failed.connect(self._on_fetch_failed)
         self._fetcher.progress.connect(self._on_fetch_progress)
@@ -1173,22 +1211,38 @@ class AddDownloadDialog(QDialog):
 
     def _import_from_txt(self):
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Open Links File", "", "Text Files (*.txt);;All Files (*)"
+            self,
+            "Import Links or Torrent File",
+            "",
+            "Links / Torrent Files (*.txt *.torrent);;"
+            "Text Files (*.txt);;Torrent Files (*.torrent);;All Files (*)",
         )
-        if file_path:
+        if not file_path:
+            return
+        if file_path.lower().endswith(".torrent"):
+            uri = torrent_uri_for_path(file_path)
+            if not uri:
+                QMessageBox.warning(
+                    self,
+                    "Error",
+                    f"Could not read torrent file:\n{file_path}",
+                )
+                return
+            lines = [uri]
+        else:
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
                     lines = [line.strip() for line in f if line.strip()]
-                if lines:
-                    current = self.url_edit.toPlainText().strip()
-                    combined = (
-                        current + "\n" + "\n".join(lines)
-                        if current
-                        else "\n".join(lines)
-                    )
-                    self.url_edit.setPlainText(combined)
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Failed to parse file:\n{str(e)}")
+                return
+
+        if lines:
+            current = self.url_edit.toPlainText().strip()
+            combined = (
+                current + "\n" + "\n".join(lines) if current else "\n".join(lines)
+            )
+            self.url_edit.setPlainText(combined)
 
     # ─────────────────────────────────────────────────────────────
     # Proxy helpers
@@ -1316,9 +1370,7 @@ class VideoDownloadDialog(QDialog):
         super().__init__(None)
         self._main_window = parent
         self.setWindowTitle("Video Download")
-        self.setMinimumWidth(600)
-        self.setMinimumHeight(340)
-        self.setSizeGripEnabled(True)
+        configure_fixed_download_dialog(self, 600, 400)
 
         self.queues = queues or []
         self.default_queue = default_queue
@@ -1358,7 +1410,8 @@ class VideoDownloadDialog(QDialog):
         self.info_layout = QFormLayout(info_group)
         self.info_layout.setSpacing(6)
 
-        self.info_placeholder = QLabel("Enter a video or playlist URL and click 'Get Info'")
+        self.info_placeholder = WrappingLabel("Enter a video or playlist URL and click 'Get Info'")
+        make_wrapping_label(self.info_placeholder)
         self.info_placeholder.setStyleSheet("color: #95a5a6; font-size: 11px;")
         self.info_layout.addRow(self.info_placeholder)
 
@@ -1394,7 +1447,7 @@ class VideoDownloadDialog(QDialog):
         video_layout.addLayout(format_form)
         video_layout.addStretch(1)
 
-        self.tabs.addTab(video_page, "Video")
+        self.tabs.addTab(make_scrollable_tab(video_page), "Video")
 
         # ── Tab 2: Options ──
         opts_page = QWidget()
@@ -1442,14 +1495,14 @@ class VideoDownloadDialog(QDialog):
             "Needed when the site asks you to sign in (bot check, age-restricted, "
             "private or members-only videos)."
         )
-        cookie_note.setWordWrap(True)
+        make_wrapping_label(cookie_note)
         cookie_note.setStyleSheet("color: #95a5a6; font-size: 11px;")
         opts_form.addRow("", cookie_note)
 
         self._on_queue_selection_changed(self.queue_combo.currentIndex())
         self._path_user_edited = False
 
-        self.tabs.addTab(opts_page, "Options")
+        self.tabs.addTab(make_scrollable_tab(opts_page), "Options")
 
         # ── Tab 3: Proxy ──
         proxy_page = QWidget()
@@ -1478,13 +1531,13 @@ class VideoDownloadDialog(QDialog):
         proxy_btn_row.addStretch()
         proxy_layout.addLayout(proxy_btn_row)
 
-        self.proxy_status_label = QLabel("")
-        self.proxy_status_label.setWordWrap(True)
+        self.proxy_status_label = WrappingLabel("")
+        make_wrapping_label(self.proxy_status_label)
         self.proxy_status_label.setStyleSheet("font-size: 11px; padding: 2px;")
         proxy_layout.addWidget(self.proxy_status_label)
         proxy_layout.addStretch(1)
 
-        self.tabs.addTab(proxy_page, "Proxy")
+        self.tabs.addTab(make_scrollable_tab(proxy_page), "Proxy")
 
         self.btn_box = QDialogButtonBox()
         self.download_btn = self.btn_box.addButton(
@@ -1645,7 +1698,8 @@ class VideoDownloadDialog(QDialog):
         self._set_playlist_mode(False)
 
         self.clear_info_layout()
-        self.info_placeholder = QLabel("Getting video info...")
+        self.info_placeholder = WrappingLabel("Getting video info...")
+        make_wrapping_label(self.info_placeholder)
         self.info_placeholder.setStyleSheet("color: #3daee9; font-size: 11px;")
         self.info_layout.addRow(self.info_placeholder)
 
@@ -1672,7 +1726,8 @@ class VideoDownloadDialog(QDialog):
 
         except Exception as e:
             self.clear_info_layout()
-            self.info_placeholder = QLabel(f"Error: {str(e)}")
+            self.info_placeholder = WrappingLabel(f"Error: {str(e)}")
+            make_wrapping_label(self.info_placeholder)
             self.info_placeholder.setStyleSheet("color: #e74c3c; font-size: 11px;")
             self.info_layout.addRow(self.info_placeholder)
             self.fetch_btn.setEnabled(True)
@@ -1726,13 +1781,15 @@ class VideoDownloadDialog(QDialog):
         self._playlist_entries = entries
 
         title = info.get("title") or "Playlist"
-        title_label = QLabel(title)
-        title_label.setWordWrap(True)
+        title_label = WrappingLabel(title)
+        make_wrapping_label(title_label)
         title_label.setStyleSheet("font-weight: 600;")
         self.info_layout.addRow("Playlist:", title_label)
         owner = info.get("uploader") or info.get("channel")
         if owner:
-            self.info_layout.addRow("Channel:", QLabel(str(owner)))
+            owner_label = WrappingLabel(str(owner))
+            make_wrapping_label(owner_label)
+            self.info_layout.addRow("Channel:", owner_label)
         self.info_layout.addRow("Videos:", QLabel(str(len(entries))))
         site = info.get("extractor_key") or info.get("extractor")
         if site:
@@ -1766,7 +1823,6 @@ class VideoDownloadDialog(QDialog):
         self._update_playlist_selection()
         self.fetch_btn.setEnabled(True)
         self.fetch_btn.setText("Get Info")
-        QTimer.singleShot(100, self.adjustSize)
 
     def _on_info_fetched(self, info):
         from core.video_worker import is_playlist_info, playlist_entries
@@ -1780,13 +1836,15 @@ class VideoDownloadDialog(QDialog):
         self._set_playlist_mode(False)
 
         title = info.get("title") or "Unknown"
-        title_label = QLabel(title)
-        title_label.setWordWrap(True)
+        title_label = WrappingLabel(title)
+        make_wrapping_label(title_label)
         title_label.setStyleSheet("font-weight: 600;")
         self.info_layout.addRow("Title:", title_label)
 
         uploader = info.get("uploader") or info.get("channel") or "Unknown"
-        self.info_layout.addRow("Channel:", QLabel(str(uploader)))
+        uploader_label = WrappingLabel(str(uploader))
+        make_wrapping_label(uploader_label)
+        self.info_layout.addRow("Channel:", uploader_label)
 
         self.info_layout.addRow("Duration:", QLabel(self._fmt_duration(info.get("duration"))))
 
@@ -1870,7 +1928,6 @@ class VideoDownloadDialog(QDialog):
         self.fetch_btn.setEnabled(True)
         self.fetch_btn.setText("Get Info")
 
-        QTimer.singleShot(100, self.adjustSize)
 
     def _on_info_fetch_finished(self, success, message):
         if not success:
@@ -1884,20 +1941,19 @@ class VideoDownloadDialog(QDialog):
             if hint:
                 self._show_cookie_hint(hint, message)
             else:
-                self.info_placeholder = QLabel(f"Error: {message}")
-                self.info_placeholder.setWordWrap(True)
+                self.info_placeholder = WrappingLabel(f"Error: {message}")
+                make_wrapping_label(self.info_placeholder)
                 self.info_placeholder.setStyleSheet("color: #e74c3c; font-size: 11px;")
                 self.info_layout.addRow(self.info_placeholder)
 
         self.fetch_btn.setEnabled(True)
         self.fetch_btn.setText("Get Info")
 
-        QTimer.singleShot(100, self.adjustSize)
 
     def _show_cookie_hint(self, hint: str, raw_error: str) -> None:
         """Explain that cookies are needed and offer to pick the file now."""
-        hint_label = QLabel(hint)
-        hint_label.setWordWrap(True)
+        hint_label = WrappingLabel(hint)
+        make_wrapping_label(hint_label)
         hint_label.setStyleSheet("color: #f39c12; font-size: 12px; font-weight: 600;")
         self.info_layout.addRow(hint_label)
 
@@ -1908,8 +1964,8 @@ class VideoDownloadDialog(QDialog):
         # Keep the original yt-dlp message, trimmed, for reference.
         details = raw_error.strip()[-300:]
         if details:
-            details_label = QLabel(details)
-            details_label.setWordWrap(True)
+            details_label = WrappingLabel(details)
+            make_wrapping_label(details_label)
             details_label.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
             )
@@ -2530,7 +2586,7 @@ class SettingsDialog(QDialog):
         super().__init__(None)
         self._main_window = parent
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(540)
+        self.setMinimumWidth(820)
         self.setSizeGripEnabled(True)
 
         self.settings = settings
@@ -2547,6 +2603,13 @@ class SettingsDialog(QDialog):
         general_layout.setSpacing(10)
         general_layout.setContentsMargins(12, 12, 12, 12)
 
+        general_columns = QHBoxLayout()
+        general_columns.setSpacing(12)
+        general_left = QVBoxLayout()
+        general_left.setSpacing(10)
+        general_right = QVBoxLayout()
+        general_right.setSpacing(10)
+
         rpc_group = QGroupBox("aria2 RPC")
         rpc_layout = QFormLayout(rpc_group)
         rpc_layout.setSpacing(6)
@@ -2561,7 +2624,7 @@ class SettingsDialog(QDialog):
         rpc_layout.addRow("Host:", self.host)
         rpc_layout.addRow("Port:", self.port)
         rpc_layout.addRow("Secret:", self.secret)
-        general_layout.addWidget(rpc_group)
+        general_left.addWidget(rpc_group)
 
         dl_group = QGroupBox("Download")
         dl_layout = QFormLayout(dl_group)
@@ -2614,7 +2677,7 @@ class SettingsDialog(QDialog):
         dl_layout.addRow("Default Connections:", self.conns)
         dl_layout.addRow("Retry Delay:", self.retry_delay)
         dl_layout.addRow("Reset Retries After:", self.retry_reset_after)
-        general_layout.addWidget(dl_group)
+        general_left.addWidget(dl_group)
 
         net_group = QGroupBox("Network Interfaces")
         net_layout = QFormLayout(net_group)
@@ -2659,7 +2722,7 @@ class SettingsDialog(QDialog):
         self.multi_interface.editingFinished.connect(self._update_routing_status)
         self._update_routing_status()
 
-        general_layout.addWidget(net_group)
+        general_right.addWidget(net_group)
 
         cleanup_group = QGroupBox("Cleanup")
         cleanup_layout = QVBoxLayout(cleanup_group)
@@ -2668,7 +2731,7 @@ class SettingsDialog(QDialog):
             settings.get("auto_clear_completed", False)
         )
         cleanup_layout.addWidget(self.auto_clear_completed)
-        general_layout.addWidget(cleanup_group)
+        general_left.addWidget(cleanup_group)
 
         rules_group = QGroupBox("Download Rules")
         rules_layout = QVBoxLayout(rules_group)
@@ -2684,7 +2747,7 @@ class SettingsDialog(QDialog):
         rules_btn = QPushButton(get_icon("configure"), "Manage Rules...")
         rules_btn.clicked.connect(self._open_rules_dialog)
         rules_layout.addWidget(rules_btn)
-        general_layout.addWidget(rules_group)
+        general_right.addWidget(rules_group)
 
         ssl_group = QGroupBox("SSL/TLS Settings")
         ssl_layout = QVBoxLayout(ssl_group)
@@ -2703,8 +2766,12 @@ class SettingsDialog(QDialog):
         warning_label.setWordWrap(True)
         ssl_layout.addWidget(warning_label)
 
-        general_layout.addWidget(ssl_group)
-        general_layout.addStretch()
+        general_right.addWidget(ssl_group)
+        general_left.addStretch()
+        general_right.addStretch()
+        general_columns.addLayout(general_left, 1)
+        general_columns.addLayout(general_right, 1)
+        general_layout.addLayout(general_columns)
 
         tabs.addTab(general_tab, get_icon("configure"), "General")
 
@@ -3454,15 +3521,8 @@ class DownloadProgressDialog(QDialog):
         self._main_window = main_window
         name = dl_data.get("name", "Download")
         self.setWindowTitle(name if name else "Download Progress")
-        self.setMinimumWidth(580)
+        configure_fixed_download_dialog(self, 580, 400)
         self.setAcceptDrops(True)
-        self.setSizeGripEnabled(True)
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint
-        )
         self.setWindowModality(Qt.WindowModality.NonModal)
 
         self._status = "unknown"
@@ -3527,8 +3587,8 @@ class DownloadProgressDialog(QDialog):
         general_layout.setContentsMargins(16, 14, 16, 14)
         general_layout.setSpacing(10)
 
-        self.name_lbl = QLabel(dl_data.get("name", "Unknown"))
-        self.name_lbl.setWordWrap(True)
+        self.name_lbl = WrappingLabel(dl_data.get("name", "Unknown"))
+        make_wrapping_label(self.name_lbl)
         f = self.name_lbl.font()
         f.setBold(True)
         f.setPointSize(max(f.pointSize(), 11))
@@ -3601,11 +3661,11 @@ class DownloadProgressDialog(QDialog):
                 info_grid.addWidget(speed_wrap, row, col_base + 1)
                 self.info_labels[key] = val_lbl
             else:
-                val_lbl = QLabel("—")
+                val_lbl = WrappingLabel("—")
                 f = val_lbl.font()
                 f.setBold(True)
                 val_lbl.setFont(f)
-                val_lbl.setWordWrap(True)
+                make_wrapping_label(val_lbl)
                 val_lbl.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
                 )
@@ -3643,20 +3703,15 @@ class DownloadProgressDialog(QDialog):
         err_header.addStretch()
         err_layout.addLayout(err_header)
 
-        self.error_reason_lbl = QLabel("")
-        self.error_reason_lbl.setWordWrap(True)
-
-        self.error_reason_lbl.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Preferred,
-        )
+        self.error_reason_lbl = WrappingLabel("")
+        make_wrapping_label(self.error_reason_lbl)
         self.error_reason_lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.error_reason_lbl.setContentsMargins(0, 2, 0, 2)
         err_layout.addWidget(self.error_reason_lbl)
 
-        self.error_retry_lbl = QLabel("")
+        self.error_retry_lbl = WrappingLabel("")
         self.error_retry_lbl.setEnabled(False)
         f = self.error_retry_lbl.font()
         f.setPointSize(max(f.pointSize() - 1, 9))
@@ -3696,7 +3751,7 @@ class DownloadProgressDialog(QDialog):
 
         general_layout.addLayout(progress_info)
 
-        self.tabs.addTab(general_tab, "General")
+        self.tabs.addTab(make_scrollable_tab(general_tab), "General")
 
         # ── Tab 2: Speed Limit ──
         speed_tab = QWidget()
@@ -3746,7 +3801,7 @@ class DownloadProgressDialog(QDialog):
             speed_hint.setStyleSheet("color: #4a4a5a;")
         speed_tab_layout.addWidget(speed_hint)
 
-        self.tabs.addTab(speed_tab, "Speed Limit")
+        self.tabs.addTab(make_scrollable_tab(speed_tab), "Speed Limit")
 
         # ── Tab 3: Technical ──
         tech_tab = QWidget()
@@ -4094,7 +4149,6 @@ class DownloadProgressDialog(QDialog):
             )
             retry = get_retry_status(dl_data)
             self.error_reason_lbl.setText(reason)
-            self.error_banner.adjustSize()
             self.error_retry_lbl.setText(f"Retry: {retry}")
             self.error_banner.setVisible(True)
         else:
@@ -4129,6 +4183,32 @@ class DownloadProgressDialog(QDialog):
         if dl_data.get("aria2_gid"):
             tech_lines.append(f"  aria2 GID        {dl_data.get('aria2_gid')}")
         tech_lines.append(f"  Connections      {dl_data.get('connections', 0)}")
+
+        if dl_data.get("is_torrent") or dl_data.get("torrent_path") or dl_data.get("info_hash"):
+            tech_lines.append("")
+            tech_lines.append("BitTorrent")
+            info_hash = dl_data.get("info_hash") or dl_data.get("infoHash")
+            if info_hash:
+                tech_lines.append(f"  InfoHash         {info_hash}")
+            if dl_data.get("numSeeders") not in (None, ""):
+                tech_lines.append(f"  Seeders          {dl_data.get('numSeeders')}")
+            if dl_data.get("seeder") not in (None, ""):
+                tech_lines.append(f"  Seeder           {dl_data.get('seeder')}")
+            try:
+                up_len = int(dl_data.get("uploadLength", 0) or 0)
+                if up_len > 0:
+                    tech_lines.append(f"  Uploaded         {format_size(up_len)}")
+                up_speed = int(dl_data.get("uploadSpeed", 0) or 0)
+                if up_speed > 0:
+                    tech_lines.append(
+                        f"  Upload speed     {format_speed(up_speed)}"
+                    )
+            except (TypeError, ValueError):
+                pass
+            if dl_data.get("torrent_path"):
+                tech_lines.append(
+                    f"  Torrent file     {dl_data.get('torrent_path')}"
+                )
 
         # Proxy info
         proxy_url = dl_data.get("proxy_url", "")

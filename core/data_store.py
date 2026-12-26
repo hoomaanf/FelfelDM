@@ -70,7 +70,10 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "yt_options",
     "save_path",
     "speed_limit",
-    "proxy_url", 
+    "proxy_url",
+    "is_torrent",
+    "torrent_path",
+    "info_hash",
 )
 
 
@@ -664,6 +667,27 @@ class DataStore:
                 f"⚠️ Error saving data (previous config on disk is "
                 f"unchanged): {e}"
             )
+
+    def remove_torrent_copy(self, info: Optional[Dict]) -> None:
+        """Delete the app's private copy of a .torrent file, if any.
+
+        Only files inside ``<config_dir>/torrents`` are ever touched so a
+        crafted/stale ``torrent_path`` can never delete a user file.
+        """
+        if not isinstance(info, dict):
+            return
+        path = info.get("torrent_path")
+        if not path:
+            return
+        try:
+            torrents_dir = os.path.abspath(os.path.join(str(self.config_dir), "torrents"))
+            resolved = os.path.abspath(path)
+            if os.path.dirname(resolved) != torrents_dir:
+                return
+            if os.path.isfile(resolved):
+                os.remove(resolved)
+        except OSError as e:
+            print(f"⚠️ [Torrent] Could not remove stored torrent copy: {e}")
 
     def save(self) -> None:
         """

@@ -575,6 +575,12 @@ class StatusDisplayMixin:
                 has_active = True
                 total_speed += int(dl.get("downloadSpeed", 0))
 
+        if not has_active:
+            # Don't let the smoothed total-speed display keep showing a
+            # decaying non-zero rate after the last download is paused.
+            self._speed_samples.clear()
+            self._smooth_speed = 0
+
         self._speed_samples.append(total_speed)
         if len(self._speed_samples) > self._max_samples:
             self._speed_samples.pop(0)

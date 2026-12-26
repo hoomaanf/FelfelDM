@@ -2,7 +2,7 @@
 
 import os
 
-from PyQt6.QtCore import QSize, QTimer, Qt
+from PyQt6.QtCore import QEvent, QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 
 from ui.delegates import CategoryDelegate, ProgressDelegate
 from ui.table_model import DownloadTableModel
-from utils.helpers import get_icon, get_resource_path
+from utils.helpers import get_icon, get_resource_path, get_torrent_icon
 from utils.style import make_primary
 
 
@@ -47,15 +47,32 @@ class UIBuilderMixin:
 
         return detect_system_theme()
 
-    def _resolve_theme_icon(self, candidates: list):
+    def _resolve_theme_icon(self, candidates: list, tint=None):
         """Return the first QIcon from `candidates` that resolves in the
         current theme, or None if none of them exist. Used to avoid relying
         on a single icon name that may be missing in some icon themes."""
         for name in candidates:
-            icon = get_icon(name)
+            icon = get_icon(name, tint=tint)
             if icon is not None and not icon.isNull():
                 return icon
         return None
+
+    def _torrent_icon(self) -> QIcon:
+        """Theme-aware Torrent icon (fixed shape across themes)."""
+        return get_torrent_icon()
+
+    def _refresh_theme_icons(self) -> None:
+        """Re-tint palette-aware icons after a runtime theme switch."""
+        icon = self._torrent_icon()
+        if hasattr(self, "btn_add_torrent"):
+            self.btn_add_torrent.setIcon(icon)
+        if hasattr(self, "torrent_action"):
+            self.torrent_action.setIcon(icon)
+        if hasattr(self, "detail_icon_labels"):
+            label = self.detail_icon_labels.get("torrent")
+            if label is not None and not icon.isNull():
+                label.setText("")
+                label.setPixmap(icon.pixmap(18, 18))
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -213,6 +230,7 @@ class UIBuilderMixin:
         self.start_queue_btn.setObjectName("start_btn")
         self.start_queue_btn.setProperty("variant", "success")
         self.start_queue_btn.setMinimumHeight(36)
+        self.start_queue_btn.setToolTip("Start the selected queue")
         self.start_queue_btn.clicked.connect(self._start_current_queue)
         btn_layout.addWidget(self.start_queue_btn)
 
@@ -220,6 +238,7 @@ class UIBuilderMixin:
         self.pause_queue_btn.setObjectName("pause_btn")
         self.pause_queue_btn.setProperty("variant", "warning")
         self.pause_queue_btn.setMinimumHeight(36)
+        self.pause_queue_btn.setToolTip("Pause the selected queue")
         self.pause_queue_btn.clicked.connect(self._pause_current_queue)
         btn_layout.addWidget(self.pause_queue_btn)
         card_lay.addLayout(btn_layout)
@@ -283,7 +302,10 @@ class UIBuilderMixin:
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)  # Status
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)  # Category
 
-        # Default widths (user can resize freely afterwards)
+        # Default widths (user can resize freely afterwards). These seed
+        # values are replaced by a proportional fit as soon as the table has
+        # its real viewport width, and keep tracking the window width until
+        # the user resizes a column manually.
         self.table.setColumnWidth(0, 260)  # Name
         self.table.setColumnWidth(1, 104)  # Size
         self.table.setColumnWidth(2, 190)  # Progress
@@ -292,6 +314,9 @@ class UIBuilderMixin:
         self.table.setColumnWidth(5, 100)  # ETA
         self.table.setColumnWidth(6, 170)  # Status
         self.table.setColumnWidth(7, 120)  # Category
+        header.sectionResized.connect(self._on_header_section_resized)
+        self.table.viewport().installEventFilter(self)
+        QTimer.singleShot(0, self._schedule_fitted_column_widths)
 
         # Right-click on the header to reset column widths
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -357,26 +382,39 @@ class UIBuilderMixin:
 
         self.btn_add = QPushButton(get_icon("download"), "Add Download")
         self.btn_add.setIconSize(icon_size)
+        self.btn_add.setToolTip("Add a new download (Ctrl+N)")
         make_primary(self.btn_add)
         self.btn_add.clicked.connect(self._add_download)
         tb_lay.addWidget(self.btn_add)
+
+        self.btn_add_torrent = QPushButton(self._torrent_icon(), " Torrent")
+        self.btn_add_torrent.setIconSize(icon_size)
+        self.btn_add_torrent.setToolTip(
+            "Add a .torrent file (Ctrl+Shift+N). Magnet links can be pasted "
+            "in Add Download."
+        )
+        self.btn_add_torrent.clicked.connect(self._add_torrent_file)
+        tb_lay.addWidget(self.btn_add_torrent)
         tb_lay.addSpacing(4)
         tb_lay.addWidget(divider())
         tb_lay.addSpacing(4)
         self.btn_toggle = QPushButton(get_icon("media-playback-pause"), "Pause")
         self.btn_toggle.setIconSize(icon_size)
+        self.btn_toggle.setToolTip("Pause or resume selected downloads (Space)")
         self.btn_toggle.clicked.connect(self._toggle_pause_resume)
         self.btn_toggle.setEnabled(False)
         tb_lay.addWidget(self.btn_toggle)
 
         self.btn_move_queue = QPushButton(get_icon("go-next"), "Move to Queue")
         self.btn_move_queue.setIconSize(icon_size)
+        self.btn_move_queue.setToolTip("Move selected downloads to another queue")
         self.btn_move_queue.clicked.connect(self._move_selected_to_queue)
         self.btn_move_queue.setEnabled(False)
         tb_lay.addWidget(self.btn_move_queue)
 
         self.btn_remove = QPushButton(get_icon("edit-delete"), "Remove")
         self.btn_remove.setIconSize(icon_size)
+        self.btn_remove.setToolTip("Remove selected downloads from the list (Delete)")
         self.btn_remove.setProperty("variant", "ghost-danger")
         self.btn_remove.clicked.connect(self._remove_selected)
         self.btn_remove.setEnabled(False)  # enabled while rows are selected
@@ -386,6 +424,7 @@ class UIBuilderMixin:
             get_icon("edit-clear"), "Clear Completed"
         )
         self.btn_clear_completed.setIconSize(icon_size)
+        self.btn_clear_completed.setToolTip("Clear completed downloads from the list")
         self.btn_clear_completed.clicked.connect(self._clear_completed_downloads)
         tb_lay.addWidget(self.btn_clear_completed)
         tb_lay.addSpacing(4)
@@ -394,6 +433,7 @@ class UIBuilderMixin:
 
         self.btn_video = QPushButton(get_icon("applications-multimedia"), " Video")
         self.btn_video.setIconSize(icon_size)
+        self.btn_video.setToolTip("Download a video from a URL")
         self.btn_video.setText(" Video")
         self.btn_video.clicked.connect(self._video_download)
         tb_lay.addWidget(self.btn_video)
@@ -402,6 +442,7 @@ class UIBuilderMixin:
 
         self.search_box = QLineEdit()
         self.search_box.setPlaceholderText("Search downloads…")
+        self.search_box.setToolTip("Search downloads (Ctrl+F)")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.setMinimumWidth(200)
         self.search_box.setMaximumWidth(280)
@@ -470,6 +511,15 @@ class UIBuilderMixin:
         add_action.triggered.connect(self._add_download)
         add_action.setShortcut("Ctrl+N")
         file_menu.addAction(add_action)
+
+        self.torrent_action = QAction(
+            self._torrent_icon(),
+            "Add Torrent File…",
+            self,
+        )
+        self.torrent_action.triggered.connect(self._add_torrent_file)
+        self.torrent_action.setShortcut("Ctrl+Shift+N")
+        file_menu.addAction(self.torrent_action)
 
         file_menu.addSeparator()
 
@@ -603,12 +653,47 @@ class UIBuilderMixin:
 
         menu.exec(header.mapToGlobal(pos))
 
+    def _on_header_section_resized(self, logical_index, old_size, new_size) -> None:
+        """Leave automatic proportional sizing once the user resizes a column."""
+        if getattr(self, "_fitting_columns", False):
+            return
+        self._columns_auto_fit = False
+
+    def eventFilter(self, watched, event) -> bool:
+        table = getattr(self, "table", None)
+        if (
+            table is not None
+            and watched is table.viewport()
+            and event.type() == QEvent.Type.Resize
+            and getattr(self, "_columns_auto_fit", False)
+        ):
+            self._schedule_fitted_column_widths()
+        return super().eventFilter(watched, event)
+
+    def _schedule_fitted_column_widths(self) -> None:
+        """Coalesce column re-fits caused by window/viewport resizes."""
+        if not getattr(self, "_columns_auto_fit", False):
+            return
+        if getattr(self, "_column_fit_pending", False):
+            return
+        self._column_fit_pending = True
+        QTimer.singleShot(0, self._apply_pending_column_fit)
+
+    def _apply_pending_column_fit(self) -> None:
+        self._column_fit_pending = False
+        if getattr(self, "_columns_auto_fit", False):
+            self._apply_fitted_column_widths()
+
     def _fit_column_widths(self) -> None:
-        """fit all download table columns to fit the viewport exactly.
+        """Fit all download table columns to the viewport and re-enable auto-fit.
 
         Widths are distributed proportionally so the total never exceeds
         the viewport — no horizontal scrollbar appears.
         """
+        self._columns_auto_fit = True
+        self._apply_fitted_column_widths()
+
+    def _apply_fitted_column_widths(self) -> None:
         header = self.table.horizontalHeader()
         available = self.table.viewport().width()
         if available <= 0:
@@ -626,24 +711,28 @@ class UIBuilderMixin:
             7: 0.08,  # Category
         }
 
-        # Resize interactively so the user can still adjust them later
-        for col in ratios:
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+        self._fitting_columns = True
+        try:
+            # Resize interactively so the user can still adjust them later
+            for col in ratios:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
 
-        # Compute and apply widths. Rounding errors are absorbed by the
-        # last column so the total exactly matches the viewport width.
-        total = sum(ratios.values())
-        assigned = 0
-        cols = sorted(ratios.keys())
+            # Compute and apply widths. Rounding errors are absorbed by the
+            # last column so the total exactly matches the viewport width.
+            total = sum(ratios.values())
+            assigned = 0
+            cols = sorted(ratios.keys())
 
-        for i, col in enumerate(cols):
-            if i == len(cols) - 1:
-                width = available - assigned
-            else:
-                width = int(available * (ratios[col] / total))
-                assigned += width
+            for i, col in enumerate(cols):
+                if i == len(cols) - 1:
+                    width = available - assigned
+                else:
+                    width = int(available * (ratios[col] / total))
+                    assigned += width
 
-            self.table.setColumnWidth(col, max(40, width))
+                self.table.setColumnWidth(col, max(40, width))
+        finally:
+            self._fitting_columns = False
 
     def _center_dialog_on_screen(self, dialog: QDialog) -> None:
         screen = QApplication.primaryScreen().geometry()
@@ -696,6 +785,7 @@ class UIBuilderMixin:
         """Show keyboard shortcuts dialog"""
         shortcuts = [
             ("Ctrl+N", "Add Download"),
+            ("Ctrl+Shift+N", "Add Torrent File"),
             ("Space", "Pause/Resume selected"),
             ("Ctrl+P", "Pause selected"),
             ("Ctrl+R", "Resume selected"),

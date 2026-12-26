@@ -4,6 +4,7 @@ import json
 import time
 import re
 import os
+import base64
 from typing import Optional, Dict, Any, List
 import urllib.request
 import urllib.error
@@ -113,6 +114,16 @@ class Aria2RPC:
             "save-session-interval=60",
             "timeout=5",
             "connect-timeout=5",
+            # BitTorrent: HTTP .torrent URLs are followed into the torrent,
+            # and seeding is disabled so a finished torrent reports complete
+            # as soon as all pieces are downloaded.
+            "follow-torrent=mem",
+            "seed-time=0",
+            "enable-dht=true",
+            # Keep metadata out of the user's download folder: we already
+            # keep private .torrent copies under <config_dir>/torrents.
+            "rpc-save-upload-metadata=false",
+            "bt-save-metadata=false",
             "pause=true",
             "check-certificate=" + ("false" if disable_ssl_verify else "true"),
         ]
@@ -388,6 +399,34 @@ class Aria2RPC:
                 self.pause(result)
         return result
 
+    def add_torrent(self, torrent_path: str, options: Dict = None) -> Optional[str]:
+        """Add a local .torrent file via aria2.addTorrent (base64 payload)."""
+        if not torrent_path:
+            return None
+        try:
+            with open(torrent_path, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            print(f"❌ [aria2 RPC] Could not read torrent file {torrent_path}: {e}")
+            return None
+        if not raw:
+            print(f"❌ [aria2 RPC] Torrent file is empty: {torrent_path}")
+            return None
+
+        if options is None:
+            options = {}
+        want_pause = options.get("pause") in ("true", True)
+        options = {k: v for k, v in options.items() if v is not None and v != ""}
+        encoded = base64.b64encode(raw).decode("ascii")
+
+        result = self._call("aria2.addTorrent", [encoded, [], options])
+
+        if result and want_pause:
+            status = self.get_status(result)
+            if status and status.get("status") in ("active", "waiting"):
+                self.pause(result)
+        return result
+
     def add_uris(self, urls: List[str], options: Dict = None) -> List[Optional[str]]:
         gids = []
         for url in urls:
@@ -396,16 +435,15 @@ class Aria2RPC:
         return gids
 
     def pause(self, gid: str) -> bool:
-        if not gid:
-            return False
+        """Pause a download immediately.
 
-        if self._is_video_gid(gid):
-            return False
-
-        result = self._call("aria2.pause", [gid])
-        return result is not None
-
-    def force_pause(self, gid: str) -> bool:
+        aria2.pause() waits for the current commands to finish. On
+        BitTorrent downloads (especially torrents that also have HTTP/web
+        seed URIs) that wait can hang indefinitely: the download keeps
+        reporting status "active" with zero connections, so the UI never
+        shows Paused. aria2.forcePause() switches aria2 to "paused" right
+        away, and the .aria2 control file is still kept so resume works.
+        """
         if not gid:
             return False
 
@@ -414,6 +452,9 @@ class Aria2RPC:
 
         result = self._call("aria2.forcePause", [gid])
         return result is not None
+
+    def force_pause(self, gid: str) -> bool:
+        return self.pause(gid)
 
     def resume(self, gid: str) -> bool:
         if not gid:
@@ -450,12 +491,13 @@ class Aria2RPC:
     def pause_multi(self, gids: List[str]) -> bool:
         """Pause many downloads in one RPC round trip instead of one call
         per gid — used for queue-level pause where looping individual
-        aria2.pause calls causes a visible, cumulative delay."""
+        aria2.pause calls causes a visible, cumulative delay. Uses
+        forcePause for the same reason as pause()."""
         real_gids = [g for g in gids if g and not self._is_video_gid(g)]
         if not real_gids:
             return True
 
-        calls = [{"methodName": "aria2.pause", "params": [gid]} for gid in real_gids]
+        calls = [{"methodName": "aria2.forcePause", "params": [gid]} for gid in real_gids]
         result = self.multicall(calls)
         return result is not None
 
@@ -567,7 +609,7 @@ class Aria2RPC:
         return result is not None
 
     def pause_all(self) -> bool:
-        result = self._call("aria2.pauseAll")
+        result = self._call("aria2.forcePauseAll")
         return result is not None
 
     def force_pause_all(self) -> bool:

@@ -294,13 +294,16 @@ class BackendWorker(QThread):
         for gid in gids:
             try:
                 self.aria2.remove(gid)
-                try:
-                    self.aria2._call("aria2.removeDownloadResult", [gid])
-                except Exception as e:
-                    print(f"⚠️ [Worker] removeDownloadResult failed for {gid[:12]}: {e}")
                 print(f"🧹 [Worker] removed untracked aria2 download {gid[:12]}")
             except Exception as e:
                 print(f"⚠️ [Worker] could not remove untracked download {gid[:12]}: {e}")
+            # A completed/stopped download can't be removed with `remove`
+            # (aria2 reports "not found"), so purge its stopped result
+            # independently; otherwise it stays in tellStopped forever.
+            try:
+                self.aria2._call("aria2.removeDownloadResult", [gid])
+            except Exception as e:
+                print(f"⚠️ [Worker] removeDownloadResult failed for {gid[:12]}: {e}")
 
     def _build_runtime_snapshot(self) -> dict:
         active = self.aria2.tell_active() or []
@@ -323,6 +326,31 @@ class BackendWorker(QThread):
                     aria2_gid = info.get("aria2_gid")
                     if aria2_gid:
                         valid_gids.add(aria2_gid)
+
+        # Magnet links resolve metadata under one gid and then aria2 creates
+        # a new gid for the actual torrent download, exposed via `followedBy`
+        # on the metadata download. Tell the UI about the hand-off and keep
+        # the new gid alive until it has been adopted, otherwise orphan
+        # cleanup would remove the real download as "untracked".
+        followed_events = []
+        for dl in all_downloads:
+            old_gid = dl.get("gid")
+            if not old_gid:
+                continue
+            download_id = gid_to_download_id.get(old_gid)
+            if not download_id:
+                continue
+            for new_gid in dl.get("followedBy") or []:
+                if not isinstance(new_gid, str) or not new_gid:
+                    continue
+                valid_gids.add(new_gid)
+                followed_events.append(
+                    {
+                        "old_gid": old_gid,
+                        "new_gid": new_gid,
+                        "download_id": download_id,
+                    }
+                )
 
         orphans: List[str] = []
 
@@ -359,6 +387,7 @@ class BackendWorker(QThread):
             "connected": True,
             "stat": self.aria2.get_global_stat() or {},
             "downloads": downloads_snapshot,
+            "followed": followed_events,
             "active": active,
             "waiting": waiting,
             "stopped": stopped,
@@ -398,10 +427,43 @@ class BackendWorker(QThread):
                 "dir",
                 "infoHash",
                 "numPieces",
+                "followedBy",
             ]
             for field in optional_fields:
                 if field in full_info:
                     complete_info[field] = full_info[field]
+
+            # BitTorrent downloads: expose the real torrent name instead of
+            # the .torrent filename / magnet placeholder, and mark them with
+            # the Torrent category so the UI is consistent everywhere.
+            bt = complete_info.get("bittorrent")
+            if isinstance(bt, dict) and bt:
+                complete_info["is_torrent"] = True
+                complete_info["category"] = "🧲 Torrent"
+                bt_info = bt.get("info")
+                if isinstance(bt_info, dict):
+                    bt_name = bt_info.get("name")
+                    if isinstance(bt_name, str) and bt_name.strip():
+                        complete_info["name"] = bt_name.strip()
+            if complete_info.get("infoHash"):
+                complete_info["info_hash"] = complete_info.get("infoHash")
+
+            # aria2's downloadSpeed/uploadSpeed are exponentially smoothed
+            # averages, so they keep decaying for a while after a download is
+            # paused (or has already finished/failed).  The UI treats status
+            # as aria2's single source of truth, so force the reported speed
+            # to 0 for every non-running state instead of showing a phantom
+            # speed on a paused torrent.
+            status = complete_info.get("status")
+            if status not in ("active", "downloading"):
+                complete_info["downloadSpeed"] = "0"
+                if "uploadSpeed" in complete_info and status in (
+                    "paused",
+                    "waiting",
+                    "error",
+                    "removed",
+                ):
+                    complete_info["uploadSpeed"] = "0"
 
             if complete_info.get("totalLength") == "0" and complete_info.get(
                 "status"
@@ -417,7 +479,18 @@ class BackendWorker(QThread):
                         uris = files[0].get("uris", [])
                         if uris and uris[0].get("uri"):
                             url = uris[0].get("uri")
+                    is_torrent = bool(complete_info.get("is_torrent")) or bool(
+                        self._is_torrent_gid(gid)
+                    )
                     if url:
+                        lower_url = url.lower()
+                        if (
+                            lower_url.startswith("magnet:")
+                            or "is_torrent" in complete_info
+                            or lower_url.split("?")[0].endswith(".torrent")
+                        ):
+                            is_torrent = True
+                    if url and not is_torrent:
                         # _fetch_size_for_gid handles adding to
                         # _fetching_sizes and cleaning up on every exit
                         # path. Adding here would leak the gid if that
@@ -439,6 +512,21 @@ class BackendWorker(QThread):
                 "errorMessage": partial_info.get("errorMessage", ""),
                 "errorCode": partial_info.get("errorCode", None),
             }
+
+    def _is_torrent_gid(self, gid: str) -> bool:
+        """True when our persisted record marks this aria2 gid as torrent."""
+        if not gid:
+            return False
+        try:
+            for q in self.store.queues:
+                for dl_id, info in q.downloads_info.items():
+                    if info.get("aria2_gid") == gid or dl_id == gid:
+                        return bool(info.get("is_torrent")) or bool(
+                            info.get("torrent_path")
+                        )
+        except Exception:
+            pass
+        return False
 
     def _get_video_status(self) -> List[dict]:
         status_list = []
@@ -645,8 +733,10 @@ class BackendWorker(QThread):
     @pyqtSlot(str)
     def _on_pause_requested(self, gid: str):
         try:
-            self.aria2.pause(gid)
-            print(f"⏸️ [Worker] Paused {gid}")
+            if self.aria2.pause(gid):
+                print(f"⏸️ [Worker] Paused {gid}")
+            else:
+                print(f"⚠️ [Worker] Pause rejected by aria2 for {gid}")
         except Exception as e:
             print(f"⚠️ [Worker] Pause failed for {gid}: {e}")
 
@@ -773,18 +863,44 @@ class BackendWorker(QThread):
                 _report(error="missing download info")
                 return
 
+            torrent_path = info.get("torrent_path") or ""
+            is_torrent = bool(info.get("is_torrent")) or bool(torrent_path)
             url = info.get("url")
             save_path = info.get("save_path") or (
                 owning_queue.save_path if owning_queue else None
             )
 
-            if not url or not save_path:
+            if is_torrent and url and (
+                str(url).lower().startswith("magnet:")
+                or str(url).lower().startswith(("http://", "https://"))
+            ):
+                pass  # remote/magnet source can be re-added from url
+            elif (
+                is_torrent
+                and not torrent_path
+                and not url
+            ):
+                print(
+                    f"❌ [Worker] Cannot re-add torrent {download_id_or_gid}: "
+                    "missing source"
+                )
+                _report(error="missing torrent source")
+                return
+
+            if (not url and not torrent_path) or not save_path:
                 print(
                     f"❌ [Worker] Cannot re-add: missing url or save_path "
                     f"for {download_id_or_gid}"
                 )
                 _report(error="missing url or save_path")
                 return
+
+            if is_torrent and not torrent_path:
+                from utils.helpers import local_torrent_path
+
+                fallback_path = local_torrent_path(url or "")
+                if fallback_path:
+                    torrent_path = fallback_path
 
             # ── 2. Rebuild options from the persisted settings ──
             # Every field below was stored by _process_add_download_common
@@ -803,8 +919,23 @@ class BackendWorker(QThread):
                 "stream-piece-selector": stream_piece_selector,
                 "continue": "true",
                 "always-resume": "true",
+                # If a previous attempt already wrote the whole file but
+                # aria2's .aria2 control file is gone (e.g. app restarted
+                # after completion), aria2 otherwise refuses with "file
+                # exists, but a control file does not exist". The user
+                # explicitly asked to retry, so allow a fresh download.
+                "allow-overwrite": "true",
                 "pause": "false",
             }
+            if is_torrent:
+                options["follow-torrent"] = "mem"
+                options["seed-time"] = "0"
+                options["enable-dht"] = "true"
+                # BitTorrent doesn't use HTTP split/stream options.
+                options.pop("split", None)
+                options.pop("max-connection-per-server", None)
+                options.pop("min-split-size", None)
+                options.pop("stream-piece-selector", None)
 
             # Re-apply the original header (User-Agent, cookies, referer…)
             if header:
@@ -850,20 +981,26 @@ class BackendWorker(QThread):
                     )
 
             # ── 4. Submit ──
-            new_gid = self.aria2.add_url(url, options)
+            if is_torrent and torrent_path and os.path.isfile(torrent_path):
+                new_gid = self.aria2.add_torrent(torrent_path, options)
+                add_method = "add_torrent"
+            else:
+                new_gid = self.aria2.add_url(url, options)
+                add_method = "add_url"
             if new_gid:
                 id_short = (
                     matched_id[:12] if matched_id else download_id_or_gid[:12]
                 )
                 print(
                     f"🔄 [Worker] Re-added id={id_short} -> gid={new_gid} "
-                    f"(conn={connections}, speed={effective_speed}K, "
+                    f"via {add_method} (conn={connections}, "
+                    f"speed={effective_speed}K, "
                     f"proxy={'yes' if 'all-proxy' in options else 'no'}, "
                     f"header={'yes' if header else 'no'})"
                 )
                 _report(new_gid=new_gid)
             else:
-                _report(error="aria2 rejected add_url")
+                _report(error="aria2 rejected re-add")
         except Exception as e:
             print(f"⚠️ [Worker] Re-add failed: {e}")
             _report(error=str(e))

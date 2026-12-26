@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.error_classifier import summarize_detailed
-from utils.helpers import format_size, get_icon
+from utils.helpers import format_size, get_icon, get_torrent_icon
 
 
 class DetailsPanelMixin:
@@ -70,20 +70,27 @@ class DetailsPanelMixin:
             ("Size", "size", ["drive-harddisk", "drive-harddisk-symbolic"]),
             ("Downloaded", "downloaded", ["download", "go-bottom", "arrow-down"]),
             ("Status", "status", ["dialog-information", "emblem-info"]),
+            ("Torrent", "torrent", ["network-workgroup-symbolic", "network-workgroup", "insert-link"]),
             ("Path", "path", ["folder", "folder-open"]),
             ("Reason", "reason", ["dialog-warning", "emblem-warning"]),
         ]
 
         self.detail_labels = {}
         self.detail_icon_labels = {}
+        self.detail_text_labels = {}
 
         for row_idx, (label_text, key, icon_candidates) in enumerate(rows):
             # -- icon --
             icon_label = QLabel()
             icon_label.setFixedSize(20, 20)
             icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            icon = self._resolve_theme_icon(icon_candidates)
-            if icon is not None:
+            if key == "torrent":
+                icon = get_torrent_icon()
+                if icon.isNull():
+                    icon = self._resolve_theme_icon(icon_candidates)
+            else:
+                icon = self._resolve_theme_icon(icon_candidates)
+            if icon is not None and not icon.isNull():
                 icon_label.setPixmap(icon.pixmap(18, 18))
             else:
                 icon_label.setText("•")
@@ -100,6 +107,7 @@ class DetailsPanelMixin:
             info_grid.addWidget(
                 lbl, row_idx, 1, alignment=Qt.AlignmentFlag.AlignVCenter
             )
+            self.detail_text_labels[key] = lbl
 
             # -- value (larger, selectable) --
             val = QLabel("—")
@@ -305,6 +313,8 @@ class DetailsPanelMixin:
             else:
                 self.detail_labels["path"].setText("—")
 
+            self._update_torrent_details(data)
+
         if hasattr(self, "detail_pause_btn"):
             real_status = data.get("status", "")
             download_type = data.get("download_type", "normal")
@@ -359,6 +369,65 @@ class DetailsPanelMixin:
             self.detail_open_btn.setEnabled(completed > 0)
         if hasattr(self, "detail_copy_btn"):
             self.detail_copy_btn.setEnabled(True)
+
+    def _update_torrent_details(self, data: dict) -> None:
+        """Show BitTorrent-specific details (info hash, peers, upload).
+
+        The row is hidden for non-torrent downloads so the panel stays
+        compact.
+        """
+        is_torrent = bool(
+            data.get("is_torrent")
+            or data.get("torrent_path")
+            or data.get("bittorrent")
+            or data.get("info_hash")
+            or data.get("infoHash")
+        )
+        widgets = [
+            self.detail_icon_labels.get("torrent"),
+            self.detail_text_labels.get("torrent"),
+            self.detail_labels.get("torrent"),
+        ]
+        for w in widgets:
+            if w is not None:
+                w.setVisible(is_torrent)
+        if not is_torrent or "torrent" not in self.detail_labels:
+            return
+
+        parts = []
+        info_hash = data.get("info_hash") or data.get("infoHash")
+        if info_hash:
+            parts.append(f"InfoHash: {str(info_hash)[:16]}…")
+
+        bittorrent = data.get("bittorrent") or {}
+        bt_info = bittorrent.get("info") if isinstance(bittorrent, dict) else None
+        if isinstance(bt_info, dict):
+            pass
+
+        seeders = data.get("numSeeders")
+        if seeders not in (None, "", "0", 0):
+            parts.append(f"Seeders: {seeders}")
+
+        if str(data.get("seeder", "")).lower() == "true":
+            parts.append("Seeding")
+
+        conns = data.get("connections")
+        try:
+            if conns and int(conns) > 0:
+                parts.append(f"Peers: {int(conns)}")
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            uploaded = int(data.get("uploadLength", 0) or 0)
+        except (TypeError, ValueError):
+            uploaded = 0
+        if uploaded > 0:
+            parts.append(f"Uploaded: {format_size(uploaded)}")
+
+        self.detail_labels["torrent"].setText(
+            "  •  ".join(parts) if parts else "BitTorrent"
+        )
 
     def _refresh_empty_state(self, *args) -> None:
         """Show a hint over the table while it has no rows."""

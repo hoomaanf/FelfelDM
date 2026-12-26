@@ -60,6 +60,7 @@ class LifecycleMixin:
                     status = info.get("status", "")
 
                     if auto_clear and status in ["complete", "completed"]:
+                        self.store.remove_torrent_copy(info)
                         to_remove.append(download_id)
                         needs_save = True
                         continue
@@ -156,6 +157,11 @@ class LifecycleMixin:
                         "matched_rule": matched_rule_name,
                         "rule_speed_limit": rule_speed,
                         "proxy_url": info.get("proxy_url", ""),
+                        "url": url,
+                        "save_path": info.get("save_path") or q.save_path,
+                        "is_torrent": bool(info.get("is_torrent")),
+                        "torrent_path": info.get("torrent_path", ""),
+                        "info_hash": info.get("info_hash", ""),
                     }
 
                     q.downloads_info[download_id]["status"] = final_status

@@ -322,6 +322,7 @@ def main():
     if theme == "auto":
         theme = "dark" if getattr(win, "_detected_dark", False) else "light"
     setup_style(app, theme)
+    win._refresh_theme_icons()
 
     # Detect if this launch is triggered by the browser extension
     is_extension_launch = bool(args.add and len(args.add) > 0)

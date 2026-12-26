@@ -19,7 +19,13 @@ from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QFont
 from core.video_worker import VideoWorker
 from utils.helpers import format_size, get_icon
-from ui.widgets import StripedProgressBar
+from ui.widgets import (
+    StripedProgressBar,
+    WrappingLabel,
+    configure_fixed_download_dialog,
+    make_scrollable_tab,
+    make_wrapping_label,
+)
 
 
 class VideoProgressDialog(QDialog):
@@ -54,15 +60,8 @@ class VideoProgressDialog(QDialog):
                 title = parent._all_downloads[download_id].get("name", title)
 
         self.setWindowTitle(title if title else "Video Download")
-        self.setMinimumWidth(560)
-        self.setSizeGripEnabled(True)
+        configure_fixed_download_dialog(self, 560, 380)
 
-        self.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint
-        )
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
@@ -143,8 +142,8 @@ class VideoProgressDialog(QDialog):
         if self.video_info:
             video_title = self.video_info.get("title", "Downloading video")
 
-        self.title_label = QLabel(video_title)
-        self.title_label.setWordWrap(True)
+        self.title_label = WrappingLabel(video_title)
+        make_wrapping_label(self.title_label)
         f = self.title_label.font()
         f.setBold(True)
         f.setPointSize(max(f.pointSize(), 11))
@@ -195,11 +194,11 @@ class VideoProgressDialog(QDialog):
             lbl.setEnabled(False)
             info_grid.addWidget(lbl, row, col_base, Qt.AlignmentFlag.AlignTop)
 
-            val_lbl = QLabel("—")
+            val_lbl = WrappingLabel("—")
             f = val_lbl.font()
             f.setBold(True)
             val_lbl.setFont(f)
-            val_lbl.setWordWrap(True)
+            make_wrapping_label(val_lbl)
             info_grid.addWidget(val_lbl, row, col_base + 1)
             self.info_labels[key] = val_lbl
 
@@ -239,7 +238,7 @@ class VideoProgressDialog(QDialog):
 
         details_layout.addLayout(progress_info)
 
-        self.tabs.addTab(details_tab, "Details")
+        self.tabs.addTab(make_scrollable_tab(details_tab), "Details")
 
         # ───────────────────────────────────────────────────────
         # Tab 2: Video Info
@@ -316,11 +315,11 @@ class VideoProgressDialog(QDialog):
                 title_label.setEnabled(False)
                 v_grid.addWidget(title_label, 0, 0, Qt.AlignmentFlag.AlignTop)
 
-                title_val = QLabel(str(video_rows[0][1]))
+                title_val = WrappingLabel(str(video_rows[0][1]))
                 f = title_val.font()
                 f.setBold(True)
                 title_val.setFont(f)
-                title_val.setWordWrap(True)
+                make_wrapping_label(title_val)
                 title_val.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
                 )
@@ -343,11 +342,11 @@ class VideoProgressDialog(QDialog):
                 lbl.setEnabled(False)
                 v_grid.addWidget(lbl, row, col_base, Qt.AlignmentFlag.AlignTop)
 
-                val_lbl = QLabel(str(value))
+                val_lbl = WrappingLabel(str(value))
                 f = val_lbl.font()
                 f.setBold(True)
                 val_lbl.setFont(f)
-                val_lbl.setWordWrap(True)
+                make_wrapping_label(val_lbl)
                 val_lbl.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
                 )
@@ -362,7 +361,7 @@ class VideoProgressDialog(QDialog):
 
         video_layout.addStretch()
 
-        self.tabs.addTab(video_tab, "Video Info")
+        self.tabs.addTab(make_scrollable_tab(video_tab), "Video Info")
 
         # ───────────────────────────────────────────────────────
         # Tab 3: Technical

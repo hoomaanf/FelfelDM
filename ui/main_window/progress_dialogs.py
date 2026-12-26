@@ -30,12 +30,6 @@ class ProgressDialogsMixin:
         if name:
             dialog.setWindowTitle(name)
 
-        dialog.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint
-        )
         dialog.setWindowModality(Qt.WindowModality.NonModal)
 
         dialog.pause_requested.connect(self._pause_from_dialog)
@@ -137,9 +131,12 @@ class ProgressDialogsMixin:
         # the dialog is still open — pop and close it here).
         self._close_progress_dialogs_for([gid])
 
+        self._discard_torrent_copy(gid)
         for q in self.store.queues:
             if gid in q.downloads:
                 q.downloads.remove(gid)
+            if gid in q.downloads_info:
+                del q.downloads_info[gid]
 
         if gid in self._all_downloads:
             del self._all_downloads[gid]
@@ -181,6 +178,7 @@ class ProgressDialogsMixin:
 
             self._close_progress_dialogs_for([gid])
 
+            self._discard_torrent_copy(gid)
             for q in self.store.queues:
                 if gid in q.downloads:
                     q.downloads.remove(gid)

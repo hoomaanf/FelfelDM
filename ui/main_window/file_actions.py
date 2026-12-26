@@ -105,7 +105,19 @@ class FileActionsMixin:
         saved_data = self.store.get_video_download(gid)
         if saved_data:
             QApplication.clipboard().setText(saved_data.get("url", ""))
-        else:
-            files = self._all_downloads.get(gid, {}).get("files", [])
-            if files and files[0].get("uris"):
-                QApplication.clipboard().setText(files[0]["uris"][0]["uri"])
+            return
+        files = self._all_downloads.get(gid, {}).get("files", [])
+        if files and files[0].get("uris"):
+            QApplication.clipboard().setText(files[0]["uris"][0]["uri"])
+            return
+        # Torrent/BT downloads may not expose uris on their files; fall
+        # back to the stored source (magnet link, .torrent URL or path).
+        url = self._all_downloads.get(gid, {}).get("url", "")
+        if not url:
+            for q in self.store.queues:
+                info = q.downloads_info.get(gid)
+                if info:
+                    url = info.get("url", "")
+                    break
+        if url:
+            QApplication.clipboard().setText(url)

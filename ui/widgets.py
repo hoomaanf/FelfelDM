@@ -3,7 +3,14 @@
 import os
 import tempfile
 
-from PyQt6.QtWidgets import QProgressBar, QWidget
+from PyQt6.QtWidgets import (
+    QFrame,
+    QLabel,
+    QProgressBar,
+    QScrollArea,
+    QSizePolicy,
+    QWidget,
+)
 from PyQt6.QtCore import QPoint, QRect, QRectF, Qt
 from PyQt6.QtGui import (
     QBrush,
@@ -13,6 +20,101 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
 )
+
+
+# Download dialogs (add / video / progress) are fixed-size windows like other
+# modals: a fixed size keeps the window manager from maximising or
+# full-screening them, without any reactive event-filter/resize dance that
+# would make the window flicker.
+def configure_fixed_download_dialog(dialog: QWidget, width: int, height: int) -> None:
+    """Give a download dialog a fixed size and no maximise/full-screen button."""
+    dialog._fixed_download_dialog = True
+    dialog._fixed_download_width = int(width)
+    dialog._fixed_download_height = int(height)
+    dialog.setSizeGripEnabled(False)
+    dialog.setFixedSize(int(width), int(height))
+
+
+def make_scrollable_tab(widget: QWidget) -> QScrollArea:
+    """Put a tab page in a frameless, transparent vertical scroll area.
+
+    The dialog size stays fixed; if wrapping labels (errors, long names,
+    playlists, ...) grow taller than the tab can show, the tab scrolls
+    instead of resizing or flickering the whole window.
+    """
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    scroll.setStyleSheet(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"
+    )
+    widget.setAutoFillBackground(False)
+    scroll.viewport().setAutoFillBackground(False)
+    scroll.setWidget(widget)
+    return scroll
+
+
+def make_wrapping_label(label):
+    """Keep long dynamic text (errors, names, paths) inside a fixed width."""
+    label.setWordWrap(True)
+    policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    policy.setHeightForWidth(True)
+    label.setSizePolicy(policy)
+    label.setMinimumWidth(0)
+    return label
+
+
+def wrap_text_for_label(text, max_run: int = 16) -> str:
+    """Insert zero-width break opportunities in long unbroken tokens.
+
+    QLabel's word wrap only breaks on whitespace, so a long URL, path or
+    error without spaces would otherwise overflow or get clipped in a
+    fixed-width dialog.  Zero-width spaces are invisible and let the label
+    wrap inside the available width.
+    """
+    if not text:
+        return text
+    max_run = max(8, int(max_run))
+    separators = "/\\?&=.,:;_-|()[]{}<>@\"'"
+    out = []
+    run = 0
+    for ch in str(text):
+        out.append(ch)
+        if ch.isspace():
+            run = 0
+        elif ch in separators:
+            out.append("\u200b")
+            run = 0
+        else:
+            run += 1
+            if run >= max_run:
+                out.append("\u200b")
+                run = 0
+    return "".join(out)
+
+
+class WrappingLabel(QLabel):
+    """QLabel that wraps even long unbroken text without widening its parent."""
+
+    def __init__(self, text: str = "", parent=None, max_run: int = 16):
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._max_run = max(8, int(max_run))
+        self._raw_text = ""
+        self.setText(text)
+
+    def setText(self, text) -> None:
+        raw = "" if text is None else str(text)
+        if raw == self._raw_text:
+            return
+        self._raw_text = raw
+        super().setText(wrap_text_for_label(raw, self._max_run))
+
+    def text(self) -> str:
+        return self._raw_text
 
 
 class DropOverlay(QWidget):
@@ -95,6 +197,10 @@ class StripedProgressBar(QProgressBar):
     video one drew square corners over the rounded background.
     """
 
+    # Fixed track colour: the empty part of the bar should look the same in
+    # every theme instead of following the application palette.
+    TRACK_COLOR = "#45475a"
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._base_color = "#89b4fa"
@@ -121,7 +227,7 @@ class StripedProgressBar(QProgressBar):
             QProgressBar {{
                 border: none;
                 border-radius: 8px;
-                background: palette(midlight);
+                background: {self.TRACK_COLOR};
             }}
             QProgressBar::chunk {{
                 border-radius: 8px;

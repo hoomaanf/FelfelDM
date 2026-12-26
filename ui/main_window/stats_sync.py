@@ -26,6 +26,8 @@ class StatsSyncMixin:
         self.status_lbl.setText("● Connected")
         self.status_lbl.setStyleSheet("color: #27ae60; font-weight: bold;")
 
+        self._apply_followed_handoffs(result.get("followed") or [])
+
         downloads_list = result.get("downloads", [])
 
         new_errors = []
@@ -107,6 +109,72 @@ class StatsSyncMixin:
 
         if self.shutdown_cb.isChecked():
             self._check_already_complete()
+
+    def _apply_followed_handoffs(self, events: List[Dict]) -> None:
+        """Adopt the gid aria2 creates when a magnet's metadata resolves.
+
+        A magnet is first added under one gid; once aria2 has fetched the
+        torrent metadata it spawns a second gid for the actual download and
+        lists it in the metadata gid's ``followedBy``. Until the UI moves
+        its record over to the new gid, the new download looks untracked
+        and orphan cleanup would remove it.
+        """
+        if not events:
+            return
+        changed = False
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            old_gid = ev.get("old_gid")
+            new_gid = ev.get("new_gid")
+            dl_id = ev.get("download_id")
+            if not new_gid:
+                continue
+
+            key = None
+            if dl_id and dl_id in self._all_downloads:
+                key = dl_id
+            elif old_gid in self._all_downloads:
+                key = old_gid
+            else:
+                for did, ddata in self._all_downloads.items():
+                    if isinstance(ddata, dict) and ddata.get("aria2_gid") == old_gid:
+                        key = did
+                        break
+            if key is None:
+                continue
+
+            data = self._all_downloads[key]
+            if data.get("aria2_gid") == new_gid:
+                continue
+
+            data["aria2_gid"] = new_gid
+            if "gid" in data:
+                data["gid"] = new_gid
+            if not data.get("is_torrent"):
+                data["is_torrent"] = True
+            if data.get("category") in (None, "", "📁 Other"):
+                data["category"] = "🧲 Torrent"
+            changed = True
+
+            for q in self.store.queues:
+                keys_to_try = [key]
+                if dl_id and dl_id != key:
+                    keys_to_try.append(dl_id)
+                for qid in keys_to_try:
+                    if qid in q.downloads_info:
+                        q.downloads_info[qid]["aria2_gid"] = new_gid
+                        q.downloads_info[qid]["is_torrent"] = True
+                        changed = True
+                        break
+
+            print(
+                f"🧲 [Torrent] Adopted new gid {new_gid[:12]} for "
+                f"{str(key)[:12]} (was {str(old_gid)[:12]})"
+            )
+
+        if changed:
+            self.store.mark_dirty()
 
     def _update_downloads_from_stats(self, downloads_list: List[Dict]) -> None:
 
@@ -211,9 +279,20 @@ class StatsSyncMixin:
                         self._completed_gids.add(download_id)
                         newly_completed.append(download_id)
 
-                self._all_downloads[download_id].update(dl)
+                target = self._all_downloads[download_id]
+                target.update(dl)
+                status = target.get("status", "")
+                if status not in ("active", "downloading"):
+                    # Same reason as in worker.py: aria2's speed average
+                    # decays slowly after pause/finish. Never show a stale
+                    # non-zero speed for a stopped download.
+                    target["downloadSpeed"] = 0
+                    if status == "paused":
+                        target["uploadSpeed"] = 0
             else:
                 self._all_downloads[download_id] = dl
+                if dl.get("status") not in ("active", "downloading"):
+                    self._all_downloads[download_id]["downloadSpeed"] = 0
 
         for download_id in newly_completed:
             self._play_completion_sound()
@@ -236,7 +315,14 @@ class StatsSyncMixin:
                     if download_id not in q.downloads_info:
                         q.downloads_info[download_id] = {}
 
-                    q.downloads_info[download_id].update(
+                    info = q.downloads_info[download_id]
+                    is_torrent = bool(
+                        dl.get("is_torrent")
+                        or dl.get("torrent_path")
+                        or info.get("is_torrent")
+                        or info.get("torrent_path")
+                    )
+                    info.update(
                         {
                             "id": download_id,
                             "aria2_gid": dl.get("aria2_gid"),
@@ -251,8 +337,24 @@ class StatsSyncMixin:
                             "error_count": self._to_int(dl.get("error_count", 0)),
                             "errorMessage": dl.get("errorMessage", ""),
                             "connections": self._to_int(dl.get("connections", 0)),
+                            "is_torrent": is_torrent,
                         }
                     )
+                    if is_torrent:
+                        info_hash = (
+                            dl.get("info_hash")
+                            or dl.get("infoHash")
+                            or info.get("info_hash")
+                        )
+                        if info_hash:
+                            info["info_hash"] = info_hash
+                        torrent_path = dl.get("torrent_path") or info.get(
+                            "torrent_path"
+                        )
+                        if torrent_path:
+                            info["torrent_path"] = torrent_path
+                        if info.get("category") in (None, "", "📁 Other"):
+                            info["category"] = "🧲 Torrent"
 
         self.store.mark_dirty()
 

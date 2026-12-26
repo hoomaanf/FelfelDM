@@ -64,6 +64,7 @@ class RemovalMixin:
             self._cancel_video_workers_for(gids_to_remove, delete_files=True)
 
             for gid in gids_to_remove:
+                self._discard_torrent_copy(gid)
                 for q in self.store.queues:
                     if gid in q.downloads:
                         q.downloads.remove(gid)
@@ -142,6 +143,19 @@ class RemovalMixin:
 
         # Let the caller return (and the window repaint) before the first RPC.
         QTimer.singleShot(0, poll)
+
+    def _discard_torrent_copy(self, gid: str) -> None:
+        """Remove the private .torrent copy belonging to a deleted download."""
+        try:
+            for q in self.store.queues:
+                info = q.downloads_info.get(gid)
+                if info and info.get("torrent_path"):
+                    self.store.remove_torrent_copy(info)
+                runtime = self._all_downloads.get(gid)
+                if runtime and runtime.get("torrent_path"):
+                    self.store.remove_torrent_copy(runtime)
+        except Exception as e:
+            print(f"⚠️ [Torrent] Could not discard stored torrent for {gid}: {e}")
 
     def _delete_paths(self, paths: List[str]) -> int:
         """Delete files, refusing directories and non-regular files."""
@@ -249,6 +263,7 @@ class RemovalMixin:
 
         # Now remove from UI + aria2
         for gid in gids_to_remove:
+            self._discard_torrent_copy(gid)
             for q in self.store.queues:
                 if gid in q.downloads:
                     q.downloads.remove(gid)
@@ -310,8 +325,11 @@ class RemovalMixin:
             except Exception:
                 pass
 
+            self._discard_torrent_copy(gid)
             if gid in q.downloads:
                 q.downloads.remove(gid)
+            if gid in q.downloads_info:
+                del q.downloads_info[gid]
             if gid in self._all_downloads:
                 del self._all_downloads[gid]
 

@@ -533,11 +533,6 @@ class VideoMixin:
                 download_id=download_id,
             )
 
-            dialog.setWindowFlags(
-                Qt.WindowType.Window
-                | Qt.WindowType.WindowCloseButtonHint
-                | Qt.WindowType.WindowMinimizeButtonHint
-            )
             dialog.setWindowModality(Qt.WindowModality.NonModal)
 
             dialog.pause_requested.connect(self._pause_video_download)

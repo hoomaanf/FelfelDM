@@ -254,12 +254,75 @@ def get_category(filename):
     return get_category_from_extension(ext)
 
 
-def get_icon(name, fallback=None):
+_TINTED_ICON_CACHE = {}
+
+
+def get_icon(name, fallback=None, tint=None):
+    """Return a themed icon, optionally repainted in a palette colour.
+
+    Some icon themes ship ``-symbolic`` icons with a hard-coded dark fill
+    (Papirus' ``network-workgroup-symbolic`` is #444444), which disappears
+    on a dark background.  Pass ``tint="text"`` (a token name from
+    :mod:`utils.style`) to repaint the icon with the active palette so it
+    stays readable in both dark and light themes.
+    """
+    cache_key = None
+    if tint:
+        try:
+            from utils.style import (
+                is_dark_palette,
+                theme_color,
+                tint_icon,
+            )
+        except Exception:
+            tint = None
+        else:
+            cache_key = (name, fallback, tint, QIcon.themeName(), is_dark_palette())
+            cached = _TINTED_ICON_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
     icon = QIcon.fromTheme(name)
     if icon.isNull() and fallback:
         icon = QIcon.fromTheme(fallback)
     if icon.isNull():
         icon = QIcon()
+
+    if tint and not icon.isNull():
+        icon = tint_icon(icon, theme_color(tint), theme_color("faint"))
+        if cache_key is not None:
+            _TINTED_ICON_CACHE[cache_key] = icon
+
+    return icon
+
+
+def get_torrent_icon():
+    """Return the Torrent icon: one fixed shape, tinted for the theme.
+
+    Icon themes disagree on what ``network-workgroup-symbolic`` looks like
+    (Papirus draws a globe, Breeze a list, Adwaita network nodes), so the
+    icon changed shape between themes.  Use the bundled SVG and repaint it
+    with the active palette text colour so light and dark mode always show
+    the same icon.
+    """
+    try:
+        from utils.style import is_dark_palette, theme_color, tint_icon
+    except Exception:
+        return QIcon.fromTheme("network-workgroup-symbolic")
+
+    cache_key = ("__torrent__", is_dark_palette())
+    cached = _TINTED_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    icon = QIcon(get_resource_path("logo/torrent.svg"))
+    if icon.isNull():
+        icon = QIcon.fromTheme("network-workgroup-symbolic")
+    if icon.isNull():
+        return QIcon()
+
+    icon = tint_icon(icon, theme_color("text"), theme_color("faint"))
+    _TINTED_ICON_CACHE[cache_key] = icon
     return icon
 
 
@@ -366,6 +429,143 @@ def get_retry_status(download: dict) -> str:
         return "Retriable" if ce.retriable else "Not retryable"
 
     return "—"
+
+# ─────────────────────────────────────────────────────────────────────
+# Torrent / magnet helpers
+# ─────────────────────────────────────────────────────────────────────
+
+def is_magnet_url(value: str) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith("magnet:")
+
+
+def local_torrent_path(value: str) -> str:
+    """Return the local filesystem path for a .torrent reference, else "".
+
+    Accepts ``file:///abs/file.torrent`` URIs and bare absolute .torrent paths.
+    The file must exist and be a regular file.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value:
+        return ""
+    path = ""
+    if value.lower().startswith("file://"):
+        from urllib.parse import urlparse, unquote
+
+        try:
+            parsed = urlparse(value)
+            if parsed.scheme.lower() != "file":
+                return ""
+            if parsed.netloc not in ("", "localhost"):
+                return ""
+            path = unquote(parsed.path)
+        except Exception:
+            return ""
+    elif value.lower().endswith(".torrent"):
+        path = value
+    else:
+        return ""
+    if not path or not path.lower().endswith(".torrent"):
+        return ""
+    try:
+        if os.path.isfile(path):
+            return path
+    except OSError:
+        pass
+    return ""
+
+
+def is_remote_torrent_url(url: str) -> bool:
+    """True for an http(s) URL whose path ends in .torrent."""
+    if not isinstance(url, str):
+        return False
+    lower = url.strip().lower()
+    if not lower.startswith(("http://", "https://")):
+        return False
+    from urllib.parse import urlparse
+
+    try:
+        return urlparse(lower).path.endswith(".torrent")
+    except Exception:
+        return False
+
+
+def is_torrent_source(url: str) -> bool:
+    return (
+        is_magnet_url(url)
+        or bool(local_torrent_path(url))
+        or is_remote_torrent_url(url)
+    )
+
+
+def magnet_display_name(url: str) -> str:
+    """Human-friendly name for a magnet URI (dn= parameter or short hash)."""
+    if not is_magnet_url(url):
+        return "Torrent"
+    from urllib.parse import parse_qs, unquote
+
+    query = url.split("?", 1)[1] if "?" in url else ""
+    params = parse_qs(query)
+    dn = (params.get("dn") or [""])[0]
+    if dn:
+        name = os.path.basename(unquote(dn)).strip().replace("\x00", "")
+        if name and name not in (".", ".."):
+            return name
+    btih = (params.get("xt") or [""])[0]
+    if btih.lower().startswith("urn:btih:"):
+        digest = btih.split(":", 2)[-1]
+        if digest:
+            return f"Magnet {digest[:8]}"
+    return "Magnet link"
+
+
+def display_name_for_url(url: str) -> str:
+    """Best-effort display/search filename for a URL, magnet, or .torrent."""
+    if not isinstance(url, str):
+        return "Unknown"
+    url = url.strip()
+    if not url:
+        return "Unknown"
+    if is_magnet_url(url):
+        return magnet_display_name(url)
+    local = local_torrent_path(url)
+    if local:
+        name = os.path.basename(local)
+        root, ext = os.path.splitext(name)
+        if ext.lower() == ".torrent" and root:
+            return root
+        return name or "Torrent"
+    from urllib.parse import urlparse, unquote
+
+    try:
+        parsed = urlparse(url)
+        candidate = os.path.basename(unquote(parsed.path))
+    except Exception:
+        candidate = ""
+    if not candidate:
+        candidate = url.split("/")[-1].split("?")[0]
+    candidate = candidate.strip()
+    if candidate.lower().endswith(".torrent"):
+        root = candidate[: -len(".torrent")].strip()
+        if root:
+            candidate = root
+    if not candidate or candidate in (".", ".."):
+        return "Unknown"
+    if any(ch in candidate for ch in '<>:"|*\\'):
+        return "Unknown"
+    return candidate
+
+
+def torrent_uri_for_path(path: str) -> str:
+    """Build a file:// URI for a local .torrent path (for the URL editor)."""
+    from pathlib import Path
+
+    try:
+        return Path(os.path.abspath(os.path.expanduser(path))).as_uri()
+    except Exception:
+        return ""
+
 
 # Sites that yt-dlp handles well and that people commonly download from.
 # Links on these hosts go straight to the video dialog without a probe.

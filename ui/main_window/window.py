@@ -20,7 +20,11 @@ from ui.export_manager import ExportManager
 from ui.splash import SplashScreen
 from ui.widgets import DropOverlay
 from ui.video_progress import VideoProgressDialog
-from utils.helpers import is_ytdlp_supported, is_known_video_site
+from utils.helpers import (
+    is_known_video_site,
+    is_torrent_source,
+    is_ytdlp_supported,
+)
 from ui.main_window.ui_builders import UIBuilderMixin
 from ui.main_window.details_panel import DetailsPanelMixin
 from ui.main_window.table_view import TableViewMixin
@@ -144,6 +148,9 @@ class MainWindow(
         self.export_manager = ExportManager(self)
         self.schedule_thread = None
         self._drop_overlay: Optional[DropOverlay] = None
+        self._columns_auto_fit = True
+        self._fitting_columns = False
+        self._column_fit_pending = False
 
     def _init_ui(self) -> None:
         theme_setting: str = self.store.settings.get("theme", "auto")
@@ -160,8 +167,8 @@ class MainWindow(
         self._start_aria2_if_needed(wait=False)
 
         self.setWindowTitle("FelfelDM")
-        self.setMinimumSize(1300, 680)
-        self.resize(1400, 680)
+        self.setMinimumSize(1480, 680)
+        self.resize(1480, 680)
 
         self.splash.update_status("Setting up queues...", 25)
         QApplication.processEvents()
@@ -281,12 +288,10 @@ class MainWindow(
             return
 
         lower = url.lower()
-        if lower.startswith("magnet:") or lower.endswith(".torrent"):
-            QMessageBox.warning(
-                self,
-                "Not Supported",
-                "BitTorrent downloads are not supported in this version.",
-            )
+        if is_torrent_source(url):
+            # Magnet links, local .torrent paths and remote .torrent URLs
+            # are handled by the Add Download dialog (BitTorrent support).
+            self._open_or_update_add_dialog([url])
             return
 
         # "youtube" is the kind older extension versions send.

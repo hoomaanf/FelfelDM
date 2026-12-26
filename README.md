@@ -62,6 +62,8 @@ bash <(curl -s https://raw.githubusercontent.com/hoomaanf/FelfelDM/main/install.
 - 📊 **Real-time Progress** — Live download speed and progress tracking
 - 🎯 **Download Rules** — Automatically apply queue, folder, connections, and speed limit based on URL pattern, extension, domain, or file size
 - 🎯 **Smart Management** — Intelligent auto-retry with configurable delay, pause/resume, and error handling
+- ⏸️ **Reliable Pause** — Pause takes effect immediately for every download type (HTTP/FTP, torrents and video) via aria2 force-pause, and paused rows show `0 B/s` instead of a stale decaying speed
+- 🎨 **Refined UI** — Wider default window with table columns that proportionally fill the available width, fixed-size download dialogs that cannot be maximized/full-screened (long errors wrap inside scrollable tabs), a two-column Settings → General tab, a fixed progress-bar track colour, a themed Torrent icon, and tooltips on every toolbar button
 - 🎯 **Single Source of Truth** — aria2 is the only source for a download's status and speed. The UI never invents state; if aria2 says `active`, the app shows `active`
 - 🚫 **Smart Duplicate Detection** — The same URL cannot be added twice to the **same queue**, but is allowed across **different queues** (with a notification naming the queues that already have it)
 - 🔄 **Smart Retry** — Automatically retry transient errors (timeout, DNS, connection, TLS packet, 5xx, 429) with a configurable delay; fail fast on permanent errors (404, 403, 401, certificate issues)
@@ -69,11 +71,12 @@ bash <(curl -s https://raw.githubusercontent.com/hoomaanf/FelfelDM/main/install.
 - ⏱️ **Countdown Retry** — Live countdown in the Status column while waiting between retry attempts (e.g. `🔄 Retrying in 5s... (2/5)`)
 - 🗑️ **Safe Removal** — Remove from list, or delete files with a confirmation dialog that lists exactly what will be deleted (main file + aria2 sidecar + temp files)
 - 🎵 **Video Download** — Download videos, audio and whole playlists from YouTube and every other site yt-dlp supports (Vimeo, X, Instagram, TikTok, Twitch, ...)
+- 🧲 **BitTorrent** — Download from magnet links, local `.torrent` files and direct HTTP/HTTPS `.torrent` URLs; torrents show their real name, land in the **Torrent** category, and expose info hash, seeders, peers and upload stats in the details panel
 - 📋 **Details Panel** — View download details (name, size, downloaded, status, path) with quick actions including Retry for failed downloads
 - 🔄 **Per-Download Retry** — A Retry button appears in the Details Panel when a download fails, re-adding it with a fresh aria2 gid
 - 📜 **Live Log Viewer** — See the current session's log in a live window (`Ctrl+L` or `View → Show Logs`), with auto-scroll, clear, and refresh
 - 🖱️ **Open Completed Files on Double-Click** — Double-click a completed download to open the file with the system default application (`Ctrl+Double-Click` opens the details dialog)
-- 📥 **Drag & Drop** — Drag links, plain-text URLs, or `.txt` files containing URLs onto the downloads table to open the Add to Queue dialog
+- 📥 **Drag & Drop** — Drag links, plain-text URLs, `.txt` files with URLs/magnet links, or `.torrent` files onto the downloads table to open the Add Download dialog
 - ⌨️ **Keyboard Shortcuts** — Full keyboard navigation for power users
 - 🌐 **Multi-Interface Downloads** — Spread one download across several network cards (Wi-Fi + Ethernet + phone tethering) and let FelfelDM add the routing rules that make each card actually carry its share — see [Multi-Interface Downloads](#multi-interface-downloads-link-aggregation)
 
@@ -180,13 +183,26 @@ Double-click a **completed** download in the main table to open it directly with
 
 ### 📥 Drag & Drop Links
 
-Drag a link, text selection, or `.txt` file containing URLs onto the **downloads table** to open the **Add to Queue** dialog pre-filled with those URLs.
+Drag a link, text selection, `.txt` file containing URLs, or a `.torrent` file onto the **downloads table** to open the **Add Download** dialog pre-filled with those URLs.
 
-- Works with **Firefox**, **Chrome**, and **plain text** selections
-- `.txt` files with URL lists are parsed automatically
-- Non-URL text and non-`.txt` files are ignored
+- Works with **Firefox**, **Chrome**, **plain text** selections, `.txt` files, and `.torrent` files
+- `.txt` files may contain HTTP(S)/FTP URLs, magnet links, and `.torrent` URLs
+- `.torrent` files are added as BitTorrent downloads
+- Non-URL text and unsupported files are ignored
 - A dashed overlay appears over the table while a drag hovers, so it's clear the drop is accepted
 - The overlay only covers the downloads table, not the whole window
+
+### 🧲 BitTorrent Downloads
+
+FelfelDM supports **magnet links**, local **`.torrent` files**, and direct **HTTP/HTTPS `.torrent` URLs** through aria2:
+
+- **Add Torrent** — Use the **Torrent** toolbar button, `File → Add Torrent File…`, or `Ctrl+Shift+N` to pick a local `.torrent` file. You can also paste magnet links or `.torrent` URLs into the Add Download dialog, use its **Import** button, drag & drop a `.torrent` file, or let the browser extension catch a `.torrent` download
+- **Private `.torrent` copy** — Local `.torrent` files are copied to `torrents/<id>.torrent` inside FelfelDM's config folder so retries still work if the original file is moved; the copy is removed when the download is removed/cancelled and is never written into your download folder
+- **Metadata in memory** — Metadata is kept in memory (`follow-torrent=mem`, `bt-save-metadata=false`, `rpc-save-upload-metadata=false`) so no extra `.torrent` files appear in the download destination
+- **Real names & Torrent category** — Once aria2 resolves the torrent metadata, the table shows the actual torrent name, a `🧲 Torrent` category/icon, and correct sizes/progress
+- **No seeding** — Seeding is disabled (`seed-time=0`); the download completes as soon as all pieces are fetched. DHT is enabled for magnet/peer discovery
+- **Details & actions** — The details panel shows InfoHash, Seeders, Seeding/Peers, and Uploaded. Pause/resume, retry (including re-adding from the stored `.torrent`), removal, and persistence work like any other download
+- **Magnet hand-off** — When a magnet or `.torrent` URL resolves, aria2 creates a new gid (`followedBy`); FelfelDM automatically adopts the new gid so progress, pause/resume, and removal keep targeting the real download
 
 ### 📜 Live Log Viewer
 
@@ -379,6 +395,13 @@ FelfelDM --update
 5. Choose queue and options
 6. Click **Download** or **Add to Queue**
 
+#### Torrent Downloads:
+
+1. Click **Torrent** in the toolbar, use `File → Add Torrent File…`, or press `Ctrl+Shift+N` and choose a `.torrent` file
+2. Or paste a magnet link / HTTP(S) `.torrent` URL into the Add Download dialog (the **Import** button can also load a `.torrent` file)
+3. Pick the queue and save folder, then click **Download** or **Add to Queue**
+4. Once aria2 resolves the metadata, the real torrent name, size and `🧲 Torrent` category are shown
+
 #### Video Downloads:
 
 1. Click **Video** button in the toolbar
@@ -397,8 +420,9 @@ FelfelDM --update
 
 Drag links from your browser (or any text selection containing URLs) onto the downloads table to add them.
 
-- The **Add to Queue** dialog opens with the dropped URLs pre-filled
-- You can also drag a `.txt` file containing a list of URLs (one per line)
+- The **Add Download** dialog opens with the dropped URLs pre-filled
+- You can also drag a `.txt` file containing a list of URLs/magnet links (one per line)
+- Dragging a local `.torrent` file adds it as a BitTorrent download
 - A dashed overlay appears over the table while you're dragging
 
 ### Preview Sizes Before Downloading
@@ -636,6 +660,7 @@ FelfelDM supports comprehensive keyboard shortcuts for efficient usage:
 | Shortcut         | Action                  |
 | ---------------- | ----------------------- |
 | `Ctrl+N`         | Add Downloads           |
+| `Ctrl+Shift+N`   | Add Torrent File        |
 | `Ctrl+U`         | Add URL                 |
 | `Space`          | Pause/Resume selected   |
 | `Ctrl+P`         | Pause selected          |
@@ -676,7 +701,7 @@ cd FelfelDM-extension
 - 📥 **One-click Download** — Add current page to FelfelDM
 - 🖱️ **Context Menu** — Right-click links, images, videos
 - 🔗 **Selected Links** — Download multiple links from selection
-- 🎯 **Download Interception** — Auto-catch browser downloads
+- 🎯 **Download Interception** — Auto-catch browser downloads (including `.torrent` links, which open in the Add Download dialog)
 - 🎯 **Video Inline Button** — A small FelfelDM icon appears on YouTube, YouTube Music and video pages of other supported sites (Vimeo, X, Instagram, TikTok, Twitch, Dailymotion, ...); click it to send the URL straight to the video dialog
 - 🔔 **Notifications** — Status updates and confirmations
 - 🎨 **Cleaner Notifications** — Fewer icons in the extension popup, so status and action feedback is easier to read at a glance

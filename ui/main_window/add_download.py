@@ -1,16 +1,29 @@
 """Adding downloads: drag & drop, the add dialog, rule matching."""
 
 import os
+import shutil
 import uuid
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QMimeData, QTimer, Qt
 from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent
-from PyQt6.QtWidgets import QApplication, QDialog, QSystemTrayIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QMessageBox,
+    QSystemTrayIcon,
+)
 
 from core.rule_engine import expand_path
 from ui.dialogs import AddDownloadDialog
 from ui.widgets import DropOverlay
+from utils.helpers import (
+    display_name_for_url,
+    is_torrent_source,
+    local_torrent_path,
+    torrent_uri_for_path,
+)
 
 
 class AddDownloadMixin:
@@ -61,23 +74,29 @@ class AddDownloadMixin:
                 if not s:
                     continue
                 if s.startswith("file://"):
-                    # Local file drop — keep the local path so the user can
-                    # see what they dropped, but only if it's a .txt we can
-                    # parse. Otherwise, skip it.
+                    # Local file drop — .txt files are parsed for links,
+                    # .torrent files are added as torrent downloads.
                     local = url.toLocalFile()
-                    if local and local.lower().endswith(".txt"):
+                    if local and local.lower().endswith(".torrent"):
+                        uri = torrent_uri_for_path(local)
+                        if uri:
+                            urls.append(uri)
+                    elif local and local.lower().endswith(".txt"):
                         try:
                             with open(local, "r", encoding="utf-8") as f:
                                 for line in f:
                                     line = line.strip()
-                                    if line and line.lower().startswith(
-                                        (
-                                            "http://",
-                                            "https://",
-                                            "ftp://",
-                                            "ftps://",
-                                            "magnet:",
+                                    if line and (
+                                        line.lower().startswith(
+                                            (
+                                                "http://",
+                                                "https://",
+                                                "ftp://",
+                                                "ftps://",
+                                                "magnet:",
+                                            )
                                         )
+                                        or is_torrent_source(line)
                                     ):
                                         urls.append(line)
                         except Exception as e:
@@ -93,7 +112,7 @@ class AddDownloadMixin:
                     continue
                 if line.lower().startswith(
                     ("http://", "https://", "ftp://", "ftps://", "magnet:")
-                ):
+                ) or is_torrent_source(line):
                     urls.append(line)
 
         # De-dup while preserving order
@@ -172,6 +191,7 @@ class AddDownloadMixin:
                     line.strip()
                     for line in clip.split("\n")
                     if line.strip().startswith(("http", "magnet:", "ftp"))
+                    or is_torrent_source(line.strip())
                 ]
                 if valid_lines:
                     dlg.url_edit.setPlainText("\n".join(valid_lines))
@@ -230,12 +250,13 @@ class AddDownloadMixin:
         dlg.setWindowModality(Qt.WindowModality.NonModal)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
-        dlg.setWindowFlags(
-            Qt.WindowType.Window
-            | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint
-        )
+        if not getattr(dlg, "_fixed_download_dialog", False):
+            dlg.setWindowFlags(
+                Qt.WindowType.Window
+                | Qt.WindowType.WindowCloseButtonHint
+                | Qt.WindowType.WindowMinimizeButtonHint
+                | Qt.WindowType.WindowMaximizeButtonHint
+            )
 
         def _cleanup():
             if self._open_dialogs.get(key) is dlg:
@@ -355,9 +376,11 @@ class AddDownloadMixin:
 
         for url in d["urls"]:
 
+            is_torrent = is_torrent_source(url)
+
             # ── Resolve rules first (they may redirect the queue) ──
             rule_size = None
-            if rules_need_size:
+            if rules_need_size and not is_torrent:
                 rule_size = self._probe_size_for_rules(
                     url,
                     options.get("all-proxy")
@@ -433,16 +456,68 @@ class AddDownloadMixin:
             if not url_is_direct and url_queue.paused and not is_schedule_active:
                 url_options["pause"] = "true"
 
+            download_id = uuid.uuid4().hex[:16]
+            torrent_path = ""
+
             # ── Submit to aria2 ──
-            gid = self.aria2.add_url(url, url_options)
-            if not gid:
-                print(f"[Add] aria2.add_url returned None for URL: {url!r}")
-                failed_urls.append((url, "aria2 rejected the URL"))
-                continue
+            if is_torrent:
+                torrent_options = url_options.copy()
+                torrent_options.update(
+                    {
+                        "follow-torrent": "mem",
+                        "seed-time": "0",
+                        "enable-dht": "true",
+                    }
+                )
+                for k in (
+                    "split",
+                    "max-connection-per-server",
+                    "min-split-size",
+                    "stream-piece-selector",
+                ):
+                    torrent_options.pop(k, None)
+
+                source_local = local_torrent_path(url)
+                if source_local:
+                    try:
+                        torrent_dir = os.path.join(
+                            str(self.store.config_dir), "torrents"
+                        )
+                        os.makedirs(torrent_dir, exist_ok=True)
+                        dest_path = os.path.join(
+                            torrent_dir, f"{download_id}.torrent"
+                        )
+                        shutil.copyfile(source_local, dest_path)
+                        torrent_path = dest_path
+                    except OSError as e:
+                        print(f"❌ [Torrent] Could not store torrent file: {e}")
+                        failed_urls.append(
+                            (url, "could not read/copy the .torrent file")
+                        )
+                        continue
+                    gid = self.aria2.add_torrent(torrent_path, torrent_options)
+                else:
+                    gid = self.aria2.add_url(url, torrent_options)
+
+                if not gid:
+                    if torrent_path:
+                        try:
+                            self.store.remove_torrent_copy(
+                                {"torrent_path": torrent_path}
+                            )
+                        except Exception:
+                            pass
+                    print(f"[Add] aria2 rejected torrent source: {url!r}")
+                    failed_urls.append((url, "aria2 rejected the torrent"))
+                    continue
+            else:
+                gid = self.aria2.add_url(url, url_options)
+                if not gid:
+                    print(f"[Add] aria2.add_url returned None for URL: {url!r}")
+                    failed_urls.append((url, "aria2 rejected the URL"))
+                    continue
 
             existing_urls.setdefault(url, set()).add(url_queue.name)
-
-            download_id = uuid.uuid4().hex[:16]
 
             url_queue.downloads.append(download_id)
 
@@ -466,7 +541,7 @@ class AddDownloadMixin:
                 "completedLength": 0,
                 "status": initial_status,
                 "files": [{"path": full_path}],
-                "category": "📁 Other",
+                "category": "🧲 Torrent" if is_torrent else "📁 Other",
                 "download_type": "normal",
                 "save_path": url_path,
                 "matched_rule": rule.name if rule else None,
@@ -482,6 +557,9 @@ class AddDownloadMixin:
                 ),
                 "header": url_options.get("header", []),
             }
+            if is_torrent:
+                common_fields["is_torrent"] = True
+                common_fields["torrent_path"] = torrent_path
 
             url_queue.downloads_info[download_id] = dict(common_fields)
 
@@ -624,27 +702,37 @@ class AddDownloadMixin:
         """Open the unified Add Download dialog (toolbar / Ctrl+N / Ctrl+U)."""
         self._open_or_update_add_dialog()
 
+    def _add_torrent_file(self) -> None:
+        """Pick a local .torrent file and open it in the Add Download dialog."""
+        start_dir = os.path.expanduser("~/Downloads")
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Add Torrent File",
+            start_dir,
+            "Torrent Files (*.torrent);;All Files (*)",
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".torrent"):
+            QMessageBox.warning(
+                self,
+                "Not a Torrent File",
+                "Please choose a file with the .torrent extension.\n"
+                "Magnet links can be pasted in the Add Download dialog.",
+            )
+            return
+        uri = torrent_uri_for_path(file_path)
+        if not uri:
+            QMessageBox.warning(
+                self, "Error", f"Could not read torrent file:\n{file_path}"
+            )
+            return
+        self._open_or_update_add_dialog([uri])
+
     def _extract_filename(self, url: str) -> str:
-
-        try:
-            raw_name = url.split("/")[-1]
-            clean_name = raw_name.split("?")[0] if "?" in raw_name else raw_name
-            clean_name = clean_name.strip()
-        except Exception:
-            return "Unknown"
-
-        # Reject dangerous or useless results.
-        if not clean_name:
-            return "Unknown"
-        if clean_name in (".", ".."):
-            return "Unknown"
-        if "/" in clean_name or "\\" in clean_name:
-            return "Unknown"
-        # Reject Windows-reserved characters too, just for safety.
-        if any(ch in clean_name for ch in '<>:"|*'):
-            return "Unknown"
-
-        return clean_name
+        return display_name_for_url(url) or "Unknown"
 
     def _parse_speed(self, speed_str: str) -> int:
         if not speed_str:

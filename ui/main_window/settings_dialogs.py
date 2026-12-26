@@ -44,6 +44,7 @@ class SettingsDialogsMixin:
 
         theme = self.store.settings.get("theme", "auto")
         setup_style(QApplication.instance(), theme)
+        self._refresh_theme_icons()
 
         new_ssl = self.store.settings.get("disable_ssl_verify", False)
         new_port = self.store.settings.get("aria2_port", 6800)
