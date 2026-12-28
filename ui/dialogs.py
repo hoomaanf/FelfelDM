@@ -1825,7 +1825,11 @@ class VideoDownloadDialog(QDialog):
         self.fetch_btn.setText("Get Info")
 
     def _on_info_fetched(self, info):
-        from core.video_worker import is_playlist_info, playlist_entries
+        from core.video_worker import (
+            extract_info_size,
+            is_playlist_info,
+            playlist_entries,
+        )
 
         self.video_info = info
         self.clear_info_layout()
@@ -1919,9 +1923,16 @@ class VideoDownloadDialog(QDialog):
         if heights:
             self.info_layout.addRow("Qualities:", QLabel(", ".join(heights[:5])))
 
-        filesize = info.get("filesize") or info.get("filesize_approx")
+        filesize = (
+            info.get("filesize")
+            or info.get("filesize_approx")
+            or extract_info_size(info)
+        )
         if filesize:
+            info["filesize"] = int(filesize)
             self.info_layout.addRow("Size:", QLabel(format_size(filesize)))
+        else:
+            self.info_layout.addRow("Size:", QLabel("Unknown"))
 
         self.format_combo.setEnabled(True)
         self.download_btn.setEnabled(True)

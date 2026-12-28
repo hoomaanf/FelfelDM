@@ -79,6 +79,8 @@ class VideoProgressDialog(QDialog):
         self._speed_text = ""
         self._eta_text = ""
         self._status_text = ""
+        self._total_bytes = 0
+        self._completed_bytes = 0
         self._worker = None
         self._is_existing_download = download_id is not None
 
@@ -182,13 +184,15 @@ class VideoProgressDialog(QDialog):
             ("Speed:", "speed"),
             ("Time left:", "eta"),
             ("Format:", "format"),
+            ("Size:", "size"),
+            ("Downloaded:", "downloaded"),
         ]
 
         self.info_labels = {}
         for i, (label_text, key) in enumerate(rows):
-            # 2 rows × 2 columns
-            row = i % 2
-            col_base = (i // 2) * 3
+            # 3 rows × 2 columns
+            row = i % 3
+            col_base = (i // 3) * 3
 
             lbl = QLabel(label_text)
             lbl.setEnabled(False)
@@ -614,6 +618,11 @@ class VideoProgressDialog(QDialog):
         speed = info.get("speed", "")
         eta = info.get("eta", "")
 
+        self.update_transfer(
+            info.get("totalLength", 0),
+            info.get("completedLength", 0),
+            progress,
+        )
         self.update_progress(progress, speed, eta)
 
         if status == "pending":
@@ -678,6 +687,7 @@ class VideoProgressDialog(QDialog):
             verify_ssl=self._verify_ssl(),
         )
         self._worker.progress.connect(self._on_progress)
+        self._worker.progress_details.connect(self._on_progress_details)
         self._worker.status.connect(self._on_status)
         self._worker.speed_eta.connect(self._on_speed_eta)
         self._worker.finished.connect(self._on_finished)
@@ -688,6 +698,42 @@ class VideoProgressDialog(QDialog):
     # ═══════════════════════════════════════════════════════════
     # Public API (kept for compatibility with existing callers)
     # ═══════════════════════════════════════════════════════════
+
+    def update_transfer(self, total_bytes, completed_bytes, progress=None):
+        """Update size/downloaded labels and keep bar/percent synchronized."""
+        try:
+            total = max(0, int(total_bytes or 0))
+        except (TypeError, ValueError):
+            total = 0
+        try:
+            completed = max(0, int(completed_bytes or 0))
+        except (TypeError, ValueError):
+            completed = 0
+
+        if total > 0:
+            completed = min(completed, total)
+            pct = int(completed * 100 / total)
+            if progress is None:
+                progress = pct
+            self.info_labels["size"].setText(format_size(total))
+            self.info_labels["downloaded"].setText(format_size(completed))
+        else:
+            self.info_labels["size"].setText("Unknown")
+            self.info_labels["downloaded"].setText(format_size(completed))
+            if progress is None:
+                progress = self._progress_value
+
+        self._total_bytes = total
+        self._completed_bytes = completed
+
+        if progress is not None:
+            try:
+                progress = max(0, min(100, int(progress)))
+            except (TypeError, ValueError):
+                progress = 0
+            self._progress_value = progress
+            self.progress_bar.setValue(progress)
+            self.percent_lbl.setText(f"{progress}%")
 
     def update_progress(self, progress: int, speed: str = "", eta: str = ""):
         self._progress_value = progress
@@ -748,6 +794,9 @@ class VideoProgressDialog(QDialog):
     # ═══════════════════════════════════════════════════════════
     # Signal handlers
     # ═══════════════════════════════════════════════════════════
+
+    def _on_progress_details(self, total_bytes, completed_bytes, percent):
+        self.update_transfer(total_bytes, completed_bytes, percent)
 
     def _on_progress(self, value):
         self._progress_value = value
@@ -891,6 +940,12 @@ class VideoProgressDialog(QDialog):
             self.info_labels["speed"].setText("Done")
             self.info_labels["eta"].setText("—")
             self.speed_eta_lbl.setText("")
+            if self._total_bytes > 0:
+                self._completed_bytes = self._total_bytes
+                self.info_labels["downloaded"].setText(
+                    format_size(self._total_bytes)
+                )
+            self._progress_value = 100
             self.progress_bar.setValue(100)
             self.percent_lbl.setText("100%")
             self._apply_progress_style("complete")

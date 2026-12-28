@@ -171,6 +171,13 @@ class VideoMixin:
         queue_name = download_data.get("queue_id", "Default")
 
         target_queue = self._get_or_create_queue(queue_name)
+        is_direct = queue_name == "__direct__"
+        if is_direct:
+            target_queue.paused = False
+        # New videos in an active queue start automatically (subject to the
+        # queue's max_concurrent limit); paused queues keep them paused until
+        # the user starts the queue.
+        initial_status = "downloading" if (is_direct or not target_queue.paused) else "paused"
 
         download_id = str(uuid.uuid4())
 
@@ -189,10 +196,13 @@ class VideoMixin:
             "save_path": download_data["save_path"],
             "queue_id": queue_name,
             "download_type": "video",
-            "status": "paused",
+            "status": initial_status,
             "progress": 0,
             "speed": "",
             "eta": "",
+            "total_size": 0,
+            "completed_bytes": 0,
+            "size_checked": False,
             "yt_options": {
                 "title": title,
                 "quality": yt_options.get("quality", "best"),
@@ -216,7 +226,10 @@ class VideoMixin:
         self._all_downloads[download_id] = {
             "gid": download_id,
             "name": title,
-            "status": "paused",
+            "status": initial_status,
+            "progress": 0,
+            "speed": "",
+            "eta": "",
             "totalLength": 0,
             "completedLength": 0,
             "downloadSpeed": 0,
@@ -230,6 +243,7 @@ class VideoMixin:
             "yt_options": video_data["yt_options"],
         }
 
+        # Always append new items: queue order is chronological insertion order.
         if download_id not in target_queue.downloads:
             target_queue.downloads.append(download_id)
 
@@ -238,7 +252,7 @@ class VideoMixin:
             "name": title,
             "totalLength": 0,
             "completedLength": 0,
-            "status": "paused",
+            "status": initial_status,
             "category": "🎬 Video",
             "download_type": "video",
             "files": [{"path": full_path}],
@@ -247,16 +261,6 @@ class VideoMixin:
         }
 
         self.store.save()
-
-        is_direct = queue_name == "__direct__"
-        if is_direct:
-            target_queue.paused = False
-            self._all_downloads[download_id]["status"] = "downloading"
-            target_queue.downloads_info[download_id]["status"] = "downloading"
-
-            self.store.update_video_status(download_id, "downloading")
-
-            self.store.save()
 
         if self.worker:
             self.worker.add_video_download(
@@ -267,6 +271,7 @@ class VideoMixin:
                     "yt_options": video_data["yt_options"],
                     "proxy": download_data.get("proxy"),
                     "queue_id": queue_name,
+                    "status": initial_status,
                 }
             )
 
@@ -300,19 +305,19 @@ class VideoMixin:
         if not data:
             print(f"⚠️ [MainWindow] No data for {download_id}")
             return
-
-        worker_exists = False
-        try:
-            with self.worker.video_lock:
-                worker_exists = download_id in self.worker.video_workers
-        except Exception:
-            worker_exists = False
-
-        if worker_exists:
-            print(f"⏭️ [MainWindow] Worker already exists for {download_id}")
+        row = self._all_downloads.get(download_id, {})
+        if data.get("status") == "completed" or row.get("status") == "completed":
+            print(f"⏭️ [MainWindow] Video already completed: {download_id}")
             return
 
         print(f"🎬 [MainWindow] Starting Video download: {download_id}")
+        if download_id in self._all_downloads:
+            self._all_downloads[download_id]["status"] = "downloading"
+            self._all_downloads[download_id]["downloadSpeed"] = 0
+        for q in self.store.queues:
+            if download_id in q.downloads_info:
+                q.downloads_info[download_id]["status"] = "downloading"
+                break
         self.worker.add_video_download(
             {
                 "id": download_id,
@@ -326,6 +331,7 @@ class VideoMixin:
                 "status": "downloading",
             }
         )
+        self._refresh_table()
 
     def _pause_video_download(self, download_id: str) -> None:
         if not hasattr(self, "worker") or not self.worker:
@@ -386,7 +392,7 @@ class VideoMixin:
                 q.downloads_info[download_id]["status"] = "downloading"
                 break
 
-        self.store.save()
+        self.store.mark_dirty()
         self._update_queue_buttons()
         self._refresh_table()
 
@@ -442,38 +448,283 @@ class VideoMixin:
             5000, lambda did=download_id: self._cancelling_video.discard(did)
         )
 
+    def _update_video_queue_info(
+        self,
+        download_id: str,
+        *,
+        total_length=None,
+        completed_length=None,
+        status=None,
+    ) -> None:
+        """Keep the owning queue's persisted metadata in sync with runtime."""
+        for q in self.store.queues:
+            info = q.downloads_info.get(download_id)
+            if info is None:
+                continue
+            changed = False
+            if total_length is not None:
+                value = int(total_length)
+                if info.get("totalLength") != value:
+                    info["totalLength"] = value
+                    changed = True
+            if completed_length is not None:
+                value = int(completed_length)
+                if info.get("completedLength") != value:
+                    info["completedLength"] = value
+                    changed = True
+            if status is not None and info.get("status") != status:
+                info["status"] = status
+                changed = True
+            if changed:
+                # Queue metadata lives in data.json; let the debounced
+                # background flush persist it (progress updates are frequent).
+                self.store.mark_dirty()
+            break
+
     def _on_video_progress(self, download_id: str, progress: int) -> None:
-        if download_id in self._all_downloads:
-            self._all_downloads[download_id]["progress"] = progress
-            self._all_downloads[download_id]["status"] = "downloading"
+        progress = max(0, min(100, int(progress or 0)))
+        row = self._all_downloads.get(download_id)
+        if row is not None:
+            row["progress"] = progress
+            if row.get("status") not in ("paused", "completed", "error"):
+                row["status"] = "downloading"
+            total_size = self._to_int(row.get("totalLength", 0))
+            completed = self._to_int(row.get("completedLength", 0))
+            if total_size > 0:
+                # Never regress the exact byte count emitted by
+                # progress_details to the rounded percentage estimate.
+                completed = max(completed, int(total_size * progress / 100))
+                completed = min(completed, total_size)
+                row["completedLength"] = completed
+            self._update_video_queue_info(
+                download_id,
+                completed_length=completed if total_size > 0 else None,
+                status=row.get("status", "downloading"),
+            )
+            self._update_open_video_dialog(
+                download_id,
+                row.get("status", "downloading"),
+                progress,
+                row.get("speed", ""),
+                row.get("eta", ""),
+                total_size,
+                row.get("completedLength", 0),
+            )
             self._refresh_table()
+
+    def _on_video_progress_details(
+        self,
+        download_id: str,
+        total_bytes,
+        completed_bytes,
+        percent: int,
+    ) -> None:
+        """Apply yt-dlp's synchronized total/downloaded/percent update."""
+        total = max(0, self._to_int(total_bytes))
+        completed = max(0, self._to_int(completed_bytes))
+        if total > 0:
+            self._size_unknown.discard(download_id)
+            completed = min(completed, total)
+            percent = max(0, min(100, int(completed * 100 / total)))
+        else:
+            percent = max(0, min(100, int(percent or 0)))
+
+        row = self._all_downloads.get(download_id)
+        if row is not None:
+            old_total = self._to_int(row.get("totalLength", 0))
+            if total > 0:
+                row["totalLength"] = total
+                row["sizeUnknown"] = False
+            else:
+                total = old_total
+            row["completedLength"] = completed
+            row["progress"] = percent
+            if row.get("status") not in ("paused", "completed", "error"):
+                row["status"] = "downloading"
+            updates = {
+                "totalLength": int(row.get("totalLength", 0) or 0),
+                "completedLength": completed,
+            }
+            self._update_video_queue_info(
+                download_id,
+                total_length=updates["totalLength"],
+                completed_length=completed,
+                status=row.get("status"),
+            )
+            size_changed = total > 0 and old_total != total
+            self.store.update_video_download(
+                download_id,
+                {
+                    "total_size": updates["totalLength"],
+                    "completed_bytes": completed,
+                    "progress": percent,
+                    **({"size_checked": True} if total > 0 else {}),
+                },
+                flush=size_changed,
+            )
+            self._update_open_video_dialog(
+                download_id,
+                row.get("status", "downloading"),
+                percent,
+                row.get("speed", ""),
+                row.get("eta", ""),
+                updates["totalLength"],
+                completed,
+            )
+            self._refresh_table()
+            self._update_progress_bar()
 
     def _on_video_status(self, download_id: str, status: str) -> None:
-        if download_id in self._all_downloads:
-            self._all_downloads[download_id]["status"] = status
-            self._update_queue_buttons()
-            self._refresh_table()
+        row = self._all_downloads.get(download_id)
+        if row is None:
+            return
+        machine_states = {
+            "downloading",
+            "paused",
+            "completed",
+            "complete",
+            "error",
+            "pending",
+            "waiting",
+            "active",
+            "cancelled",
+        }
+        if status in machine_states:
+            row["status"] = status
+            if status == "paused":
+                row["speed"] = ""
+                row["downloadSpeed"] = 0
+            self._update_video_queue_info(download_id, status=status)
+        else:
+            row["status_text"] = status
+        self._update_queue_buttons()
+        self._refresh_table()
 
     def _on_video_speed(self, download_id: str, speed: str, eta: str) -> None:
-        if download_id in self._all_downloads:
-            self._all_downloads[download_id]["speed"] = speed
-            self._all_downloads[download_id]["eta"] = eta
-            self._all_downloads[download_id]["downloadSpeed"] = self._parse_speed(speed)
+        row = self._all_downloads.get(download_id)
+        if row is not None:
+            row["speed"] = speed
+            row["eta"] = eta
+            row["downloadSpeed"] = self._parse_speed(speed)
             self._refresh_table()
 
     def _on_video_size_fetched(self, download_id: str, size: int) -> None:
-        if size <= 0:
+        size = max(0, self._to_int(size))
+        row = self._all_downloads.get(download_id)
+        row_total = self._to_int(row.get("totalLength", 0)) if row else 0
+        if size <= 0 and row_total <= 0:
             self._size_unknown.add(download_id)
         else:
             self._size_unknown.discard(download_id)
-        if download_id in self._all_downloads:
-            self._all_downloads[download_id]["totalLength"] = max(size, 0)
+
+        if row is not None:
+            if size > 0:
+                old_total = self._to_int(row.get("totalLength", 0))
+                # If a live progress update already supplied a real total
+                # (possibly delivered before this queued metadata signal),
+                # never replace it with the metadata estimate.
+                effective_size = old_total if old_total > 0 else size
+                progress = max(0, min(100, self._to_int(row.get("progress", 0))))
+                completed = self._to_int(row.get("completedLength", 0))
+                completed = max(completed, int(effective_size * progress / 100))
+                completed = max(0, min(completed, effective_size))
+                if completed > 0:
+                    progress = max(progress, int(completed * 100 / effective_size))
+                progress = max(0, min(100, progress))
+                row["totalLength"] = effective_size
+                row["sizeUnknown"] = False
+                row["completedLength"] = completed
+                row["progress"] = progress
+                self._update_video_queue_info(
+                    download_id,
+                    total_length=effective_size,
+                    completed_length=completed,
+                )
+                self.store.update_video_download(
+                    download_id,
+                    {
+                        "total_size": effective_size,
+                        "completed_bytes": completed,
+                        "progress": progress,
+                        "size_checked": True,
+                    },
+                    flush=old_total != effective_size,
+                )
+                self._update_open_video_dialog(
+                    download_id,
+                    row.get("status", "paused"),
+                    progress,
+                    row.get("speed", ""),
+                    row.get("eta", ""),
+                    effective_size,
+                    completed,
+                )
             self._refresh_table()
+            self._update_progress_bar()
 
     def _on_video_finished(
         self, download_id: str, success: bool, message: str
     ) -> None:
         print(f"🎬 [MainWindow] Video finished: {download_id} success={success}")
+
+        row = self._all_downloads.get(download_id)
+        if row is not None:
+            saved = self.store.get_video_download(download_id) or {}
+            if success:
+                row["status"] = "completed"
+                row["progress"] = 100
+                # The backend stores the authoritative final size before it
+                # emits video_finished. Prefer it over a possibly stale row.
+                total_size = self._to_int(saved.get("total_size", 0))
+                if total_size <= 0:
+                    total_size = self._to_int(row.get("totalLength", 0))
+                if total_size <= 0:
+                    total_size = self._to_int(saved.get("completed_bytes", 0))
+                if total_size > 0:
+                    row["totalLength"] = total_size
+                    row["completedLength"] = total_size
+                else:
+                    row["completedLength"] = max(
+                        self._to_int(row.get("completedLength", 0)),
+                        self._to_int(saved.get("completed_bytes", 0)),
+                    )
+                self._size_unknown.discard(download_id)
+                self._update_video_queue_info(
+                    download_id,
+                    total_length=total_size,
+                    completed_length=row.get("completedLength", total_size),
+                    status="completed",
+                )
+            else:
+                row["status"] = "error"
+                row["progress"] = max(
+                    self._to_int(row.get("progress", 0)),
+                    self._to_int(saved.get("progress", 0)),
+                )
+                if self._to_int(row.get("totalLength", 0)) <= 0:
+                    row["totalLength"] = self._to_int(saved.get("total_size", 0))
+                row["completedLength"] = max(
+                    self._to_int(row.get("completedLength", 0)),
+                    self._to_int(saved.get("completed_bytes", 0)),
+                )
+                row["errorMessage"] = message
+                self._update_video_queue_info(
+                    download_id,
+                    total_length=row.get("totalLength", 0),
+                    completed_length=row.get("completedLength", 0),
+                    status="error",
+                )
+            self.store.update_video_download(
+                download_id,
+                {
+                    "status": row["status"],
+                    "progress": row.get("progress", 0),
+                    "completed_bytes": row.get("completedLength", 0),
+                    "total_size": row.get("totalLength", 0),
+                    "error_message": message if not success else "",
+                },
+                flush=True,
+            )
 
         if download_id in self._video_dialogs:
             dialog = self._video_dialogs[download_id]
@@ -498,6 +749,7 @@ class VideoMixin:
             )
 
         self._refresh_table()
+        self._update_progress_bar()
 
     def _open_video_progress_dialog(self, download_id: str) -> None:
         try:
@@ -561,7 +813,10 @@ class VideoMixin:
                 progress = dl_data.get("progress", 0)
                 speed = dl_data.get("speed", "")
                 eta = dl_data.get("eta", "")
+                total_size = self._to_int(dl_data.get("totalLength", 0))
+                completed = self._to_int(dl_data.get("completedLength", 0))
 
+                dialog.update_transfer(total_size, completed, progress)
                 dialog.update_progress(progress, speed, eta)
 
                 if status == "paused":
@@ -570,6 +825,10 @@ class VideoMixin:
                     dialog.update_pause_state(False)
                 elif status == "completed":
                     dialog.update_finished(True, "Download completed!")
+                elif status == "error":
+                    dialog.update_finished(
+                        False, dl_data.get("errorMessage", "Download failed")
+                    )
 
         except Exception as e:
             print(f"❌ Error opening Video dialog: {e}")
@@ -602,17 +861,75 @@ class VideoMixin:
                 continue
 
             saved_data = self.store.get_video_download(yt_id)
-            status = yt_data.get("status", "pending")
-            progress = yt_data.get("progress", 0)
+            existing = self._all_downloads.get(yt_id)
+            existing_speed = existing.get("speed", "") if existing else ""
+
+            snap_status = yt_data.get("status", "pending")
+            snap_progress = max(
+                0, min(100, self._to_int(yt_data.get("progress", 0)))
+            )
+            snap_total = max(0, self._to_int(yt_data.get("total_size", 0)))
+            snap_completed = max(0, self._to_int(yt_data.get("completed_bytes", 0)))
+            snap_checked = bool(yt_data.get("size_checked"))
+
+            if saved_data:
+                # Every live transition updates the store synchronously (both
+                # from the backend and from the live signal handlers), while
+                # the 300ms stats snapshot can lag behind. Treat the store as
+                # authoritative so a stale poll cannot revert a just-known
+                # size, progress or completed state.
+                status = saved_data.get("status") or snap_status
+                total_size = self._to_int(saved_data.get("total_size", 0))
+                if total_size <= 0 and snap_total > 0:
+                    total_size = snap_total
+                completed = self._to_int(saved_data.get("completed_bytes", 0))
+                if completed <= 0 and snap_completed > 0:
+                    completed = snap_completed
+                progress = max(
+                    0, min(100, self._to_int(saved_data.get("progress", 0)))
+                )
+                if progress <= 0 and snap_progress > 0:
+                    progress = snap_progress
+                size_checked = bool(saved_data.get("size_checked")) or snap_checked
+                saved_total = self._to_int(saved_data.get("total_size", 0))
+            else:
+                status = snap_status
+                total_size = snap_total
+                completed = snap_completed
+                progress = snap_progress
+                size_checked = snap_checked
+                saved_total = 0
+
             speed = yt_data.get("speed", "")
             eta = yt_data.get("eta", "")
-            total_size = yt_data.get("total_size", 0)
+            if status == "paused":
+                speed = ""
+                eta = ""
+            elif not speed and status == "downloading":
+                speed = existing_speed
             title = yt_data.get("title", "Unknown")
 
             if saved_data:
                 title = saved_data.get("yt_options", {}).get("title", title)
 
-            completed = int(total_size * progress / 100) if total_size > 0 else 0
+            if total_size > 0:
+                self._size_unknown.discard(yt_id)
+                if status in ("completed", "complete"):
+                    completed = total_size
+                    progress = 100
+                else:
+                    if progress > 0:
+                        completed = max(completed, int(total_size * progress / 100))
+                    completed = max(0, min(completed, total_size))
+                    if completed > 0:
+                        progress = max(progress, int(completed * 100 / total_size))
+                    progress = max(0, min(100, progress))
+            else:
+                completed = 0
+                if status in ("completed", "complete"):
+                    progress = 100
+                elif size_checked:
+                    self._size_unknown.add(yt_id)
 
             if yt_id in self._all_downloads:
                 self._all_downloads[yt_id].update(
@@ -647,11 +964,34 @@ class VideoMixin:
                     "download_type": "video",
                 }
 
-            if saved_data and saved_data.get("status") != status:
-                self.store.update_video_status(yt_id, status)
+            if saved_data:
+                updates = {}
+                if saved_data.get("status") != status:
+                    updates["status"] = status
+                if saved_total != total_size:
+                    updates["total_size"] = total_size
+                if self._to_int(saved_data.get("completed_bytes", 0)) != completed:
+                    updates["completed_bytes"] = completed
+                if self._to_int(saved_data.get("progress", 0)) != progress:
+                    updates["progress"] = progress
+                if (total_size > 0 or size_checked) and not saved_data.get(
+                    "size_checked"
+                ):
+                    updates["size_checked"] = True
+                if updates:
+                    self.store.update_video_download(
+                        yt_id, updates, flush=total_size != saved_total
+                    )
+
+            self._update_video_queue_info(
+                yt_id,
+                total_length=total_size,
+                completed_length=completed,
+                status=status,
+            )
 
             self._update_open_video_dialog(
-                yt_id, status, progress, speed, eta, total_size
+                yt_id, status, progress, speed, eta, total_size, completed
             )
 
         # Self-heal: a Video row that still claims to be active although
@@ -668,6 +1008,11 @@ class VideoMixin:
                 info["status"] = "paused"
                 info["speed"] = ""
                 info["downloadSpeed"] = 0
+                self._update_video_queue_info(did, status="paused")
+                self.store.update_video_download(
+                    did, {"status": "paused"}, flush=False
+                )
+                self.store.mark_dirty()
 
     def _update_open_video_dialog(
         self,
@@ -677,6 +1022,7 @@ class VideoMixin:
         speed: str,
         eta: str,
         total_size: int,
+        completed_bytes: int = 0,
     ) -> None:
         if download_id not in self._video_dialogs:
             return
@@ -684,6 +1030,8 @@ class VideoMixin:
         dialog = self._video_dialogs[download_id]
 
         try:
+            if hasattr(dialog, "update_transfer"):
+                dialog.update_transfer(total_size, completed_bytes, progress)
             dialog.update_progress(progress, speed, eta)
 
             if status == "paused":

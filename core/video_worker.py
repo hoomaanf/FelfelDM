@@ -126,6 +126,285 @@ def playlist_entries(info: dict) -> list:
     return out
 
 
+_SIZE_UNIT_EXPONENTS = {
+    "": 0,
+    "K": 1,
+    "M": 2,
+    "G": 3,
+    "T": 4,
+    "P": 5,
+    "E": 6,
+    "Z": 7,
+    "Y": 8,
+}
+
+
+def parse_size_bytes(number, unit: str) -> int:
+    """Convert a yt-dlp size like ``12.5MiB`` to bytes.
+
+    yt-dlp uses binary units (KiB/MiB/GiB) for progress output and some
+    extractors; plain KB/MB strings are treated as decimal units for
+    compatibility with the rest of the UI.
+    """
+    try:
+        value = float(str(number).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0
+    u = (unit or "").strip().upper()
+    if u.endswith("IB"):
+        base = 1024
+        prefix = u[:-2]
+    elif u.endswith("B"):
+        base = 1000
+        prefix = u[:-1]
+    else:
+        base = 1024
+        prefix = u
+    exponent = _SIZE_UNIT_EXPONENTS.get(prefix)
+    if exponent is None:
+        return 0
+    return max(0, int(value * (base**exponent)))
+
+
+def probe_url_size(
+    url: str,
+    headers: Optional[dict] = None,
+    proxy_url: Optional[str] = None,
+    verify_ssl: bool = True,
+    timeout: float = 15,
+) -> int:
+    """Best-effort Content-Length probe for direct media URLs.
+
+    yt-dlp's generic extractor often returns no ``filesize`` for a plain
+    ``https://.../video.mp4`` link even though the server sends a
+    Content-Length header. Probing the resolved media URL fills that gap so
+    the UI can show the real size before the download starts.
+    """
+    if not url or not str(url).startswith(("http://", "https://")):
+        return 0
+
+    import ssl
+    import urllib.request
+
+    handlers = []
+    if proxy_url:
+        handlers.append(
+            urllib.request.ProxyHandler(
+                {"http": proxy_url, "https": proxy_url}
+            )
+        )
+    if not verify_ssl:
+        handlers.append(
+            urllib.request.HTTPSHandler(
+                context=ssl._create_unverified_context()
+            )
+        )
+    opener = urllib.request.build_opener(*handlers)
+
+    def _request(method: str, extra: Optional[dict] = None, ranged=False) -> int:
+        req = urllib.request.Request(url, method=method)
+        hdrs = headers or {}
+        has_ua = any(str(key).lower() == "user-agent" for key in hdrs)
+        if not has_ua:
+            # Some CDNs (e.g. Cloudflare) reject the default urllib
+            # User-Agent with 403 before returning headers.
+            req.add_header(
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+            )
+        for key, value in hdrs.items():
+            if value is not None:
+                req.add_header(str(key), str(value))
+        for key, value in (extra or {}).items():
+            req.add_header(key, value)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if ranged:
+                    content_range = resp.headers.get("Content-Range") or ""
+                    m = re.search(r"/(\d+)\s*$", content_range)
+                    if m:
+                        return int(m.group(1))
+                    # Server ignored Range and sent the whole file's headers.
+                    if getattr(resp, "status", None) == 200:
+                        length = resp.headers.get("Content-Length")
+                        if length and length.strip().isdigit():
+                            return int(length)
+                    return 0
+                length = resp.headers.get("Content-Length")
+                if length and length.strip().isdigit():
+                    value = int(length)
+                    return value if value > 0 else 0
+        except Exception:
+            return 0
+        return 0
+
+    size = _request("HEAD")
+    if size > 0:
+        return size
+    # Some servers reject HEAD; a 1-byte ranged GET exposes the total via
+    # Content-Range without downloading the file.
+    return _request("GET", {"Range": "bytes=0-0"}, ranged=True)
+
+
+def extract_info_size(info: dict, format_id: Optional[str] = None) -> int:
+    """Best available total byte size from yt-dlp JSON metadata.
+
+    For merged downloads (the common ``bv+ba/b`` case) the top-level
+    ``filesize`` is absent; the real size is the sum of the selected
+    ``requested_formats``. The previous implementation only summed those
+    when a specific format id was chosen, which is why the default download
+    showed "Unknown" until yt-dlp reported progress.
+    """
+    if not isinstance(info, dict):
+        return 0
+
+    def _fmt_size(fmt: dict) -> int:
+        if not isinstance(fmt, dict):
+            return 0
+        for key in ("filesize", "filesize_approx"):
+            value = fmt.get(key)
+            try:
+                value = int(value or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+        return 0
+
+    # yt-dlp exposes the selected streams either as requested_formats
+    # (classic) or requested_downloads (newer versions). For merged
+    # video+audio downloads the combined size is the sum of both streams.
+    for key in ("requested_formats", "requested_downloads"):
+        requested = info.get(key) or []
+        if isinstance(requested, list) and requested:
+            requested_sizes = [
+                _fmt_size(fmt) for fmt in requested if isinstance(fmt, dict)
+            ]
+            if requested_sizes and all(s > 0 for s in requested_sizes):
+                return sum(requested_sizes)
+            # Some extractors only provide an approximate size for one
+            # stream; a sum of the known streams is still more useful than
+            # nothing.
+            total = sum(s for s in requested_sizes if s > 0)
+            if total > 0:
+                top = _fmt_size(info)
+                return max(total, top) if top else total
+
+    top_size = _fmt_size(info)
+    if top_size > 0:
+        return top_size
+
+    formats = [fmt for fmt in (info.get("formats") or []) if isinstance(fmt, dict)]
+    if format_id and format_id not in ("best", "bestaudio"):
+        for fmt in formats:
+            if str(fmt.get("format_id")) == str(format_id):
+                size = _fmt_size(fmt)
+                if size > 0:
+                    return size
+
+    # Last-resort fallback for sites that only publish per-format sizes.
+    max_size = 0
+    for fmt in formats:
+        size = _fmt_size(fmt)
+        if size > max_size:
+            max_size = size
+    return max_size
+
+
+class _YtDlpProgressTracker:
+    """Parse yt-dlp progress lines into synchronized size/progress values.
+
+    yt-dlp reports progress per output stream; a merged ``video+audio``
+    download prints a fresh 0-100% sequence for the second stream. Tracking
+    a completed-stream base total makes the combined total size, downloaded
+    bytes and percentage stay consistent across both streams.
+    """
+
+    _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+    _SIZE_RE = re.compile(
+        r"\bof\s+~?\s*([\d.,]+)\s*([KMGTPEZY]?i?B)\b", re.IGNORECASE
+    )
+    _SPEED_RE = re.compile(
+        r"([\d.]+\s*[KMGTPEZY]?i?B/s)", re.IGNORECASE
+    )
+    _ETA_RE = re.compile(r"ETA\s+([\d:]+|\w+)")
+
+    def __init__(self):
+        self.base_bytes = 0
+        self.current_path: Optional[str] = None
+        self.current_total = 0
+        self.total_size = 0
+        self.completed_bytes = 0
+        self.percent = 0
+
+    def feed(self, line: str) -> dict:
+        result: dict = {}
+        if not line:
+            return result
+        clean = line.strip()
+
+        dest = re.match(r"^\[download\]\s+Destination:\s*(.+)$", clean)
+        if dest:
+            path = dest.group(1).strip()
+            if self.current_path is not None and path != self.current_path:
+                if self.current_total > 0:
+                    self.base_bytes += self.current_total
+                self.current_total = 0
+            self.current_path = path
+            return result
+
+        already = re.match(
+            r"^\[download\]\s+(.+?)\s+has already been downloaded", clean
+        )
+        if already:
+            path = already.group(1).strip()
+            if self.current_path is not None and path != self.current_path:
+                if self.current_total > 0:
+                    self.base_bytes += self.current_total
+                self.current_total = 0
+            self.current_path = path
+            return result
+
+        if "[download]" not in clean:
+            return result
+
+        percent_match = self._PERCENT_RE.search(clean)
+        if not percent_match:
+            return result
+
+        percent = float(percent_match.group(1))
+        size_match = self._SIZE_RE.search(clean)
+        if size_match:
+            stream_total = parse_size_bytes(size_match.group(1), size_match.group(2))
+            if stream_total > 0:
+                self.current_total = stream_total
+
+        if self.current_total > 0:
+            total = self.base_bytes + self.current_total
+            ratio = max(0.0, min(percent, 100.0)) / 100.0
+            completed = self.base_bytes + int(self.current_total * ratio)
+            if percent >= 100:
+                completed = total
+            self.total_size = total
+            self.completed_bytes = completed
+            self.percent = int((completed * 100) / total) if total > 0 else int(percent)
+            result["total"] = total
+            result["completed"] = completed
+            result["percent"] = self.percent
+        else:
+            self.percent = int(percent)
+            result["percent"] = self.percent
+
+        speed_match = self._SPEED_RE.search(clean)
+        if speed_match:
+            result["speed"] = speed_match.group(1).strip()
+        eta_match = self._ETA_RE.search(clean)
+        if eta_match:
+            result["eta"] = eta_match.group(1)
+        return result
+
+
 def _is_safe_path(path: Path, output_dir: Path) -> bool:
     """Reject anything that escapes output_dir via "..", symlinks, or
     is a directory."""
@@ -144,6 +423,10 @@ def _is_safe_path(path: Path, output_dir: Path) -> bool:
 
 class VideoWorker(QThread):
     progress = pyqtSignal(int)
+    # (total_bytes, downloaded_bytes, percent) — keeps size, downloaded
+    # bytes and progress synchronized even when yt-dlp reveals the real
+    # total only once the download starts.
+    progress_details = pyqtSignal(object, object, int)
     status = pyqtSignal(str)
     speed_eta = pyqtSignal(str, str)
     finished = pyqtSignal(bool, str)
@@ -187,6 +470,7 @@ class VideoWorker(QThread):
         self._is_running = False
         self._last_progress = 0
         self._file_size = 0
+        self.final_size = 0
         self.format_id = format_id
         self.quality = quality
         self.format_spec = format_spec
@@ -363,35 +647,25 @@ class VideoWorker(QThread):
                 self.size_fetched.emit(0)
                 return
 
-            filesize = info.get("filesize")
-            if not filesize:
-                filesize = info.get("filesize_approx", 0)
-
-            if format_id and format_id not in ("best", "bestaudio"):
-                requested = info.get("requested_formats", [])
-                if requested:
-                    total = 0
-                    for fmt in requested:
-                        fsize = fmt.get("filesize") or fmt.get("filesize_approx", 0)
-                        if fsize:
-                            total += int(fsize)
-                    if total > 0:
-                        filesize = total
-                        print(f"📏 [SIZE] Using requested_formats size: {total}")
-
-            if not filesize and format_id and format_id not in ("best", "bestaudio"):
-                formats = info.get("formats", [])
-                for fmt in formats:
-                    if str(fmt.get("format_id")) == str(format_id):
-                        fsize = fmt.get("filesize") or fmt.get("filesize_approx", 0)
-                        if fsize:
-                            filesize = int(fsize)
-                            print(
-                                f"📏 [SIZE] Found format {format_id} size: {filesize}"
-                            )
-                            break
-
-            if filesize and int(filesize) > 0:
+            filesize = extract_info_size(info, format_id)
+            if filesize <= 0:
+                # Fallback for direct media URLs where yt-dlp's generic
+                # extractor reports no filesize but the HTTP response has a
+                # Content-Length header.
+                probe_url = info.get("url") if isinstance(info, dict) else None
+                if isinstance(probe_url, str) and probe_url:
+                    filesize = probe_url_size(
+                        probe_url,
+                        headers=info.get("http_headers"),
+                        proxy_url=self.proxy_url,
+                        verify_ssl=self.verify_ssl,
+                    )
+                    if filesize > 0:
+                        print(
+                            "📏 Got file size from HTTP headers: "
+                            f"{filesize} bytes"
+                        )
+            if filesize > 0:
                 self._file_size = int(filesize)
                 print(
                     f"📏 File size: {self._file_size} bytes "
@@ -399,20 +673,8 @@ class VideoWorker(QThread):
                 )
                 self.size_fetched.emit(self._file_size)
             else:
-                formats = info.get("formats", [])
-                max_size = 0
-                for f in formats:
-                    fsize = f.get("filesize") or f.get("filesize_approx", 0)
-                    if fsize and int(fsize) > max_size:
-                        max_size = int(fsize)
-
-                if max_size > 0:
-                    self._file_size = max_size
-                    print(f"📏 File size from formats: {self._file_size} bytes")
-                    self.size_fetched.emit(self._file_size)
-                else:
-                    print(f"⚠️ Could not determine file size for {self.url}")
-                    self.size_fetched.emit(1)
+                print(f"⚠️ Could not determine file size for {self.url}")
+                self.size_fetched.emit(1)
 
         except subprocess.TimeoutExpired:
             print("❌ Timeout while fetching size")
@@ -434,11 +696,15 @@ class VideoWorker(QThread):
     #  Pause / Resume
     # ─────────────────────────────────────────────────────────────
     def pause(self):
-        if self.process and not self.is_paused and self._is_running:
+        # Allow pausing while the thread is starting up: if the child process
+        # has not been spawned yet, _download() checks is_paused right after
+        # Popen and stops it before reading any progress.
+        if not self.is_paused and self.is_running():
             self.is_paused = True
             try:
-                pgid = os.getpgid(self.process.pid)
-                os.killpg(pgid, signal.SIGSTOP)
+                if self.process:
+                    pgid = os.getpgid(self.process.pid)
+                    os.killpg(pgid, signal.SIGSTOP)
                 self.paused.emit()
                 self.status.emit("⏸ Paused")
                 print("⏸️ Video download paused")
@@ -446,11 +712,12 @@ class VideoWorker(QThread):
                 print(f"Pause error: {e}")
 
     def resume(self):
-        if self.process and self.is_paused and self._is_running:
+        if self.is_paused:
             self.is_paused = False
             try:
-                pgid = os.getpgid(self.process.pid)
-                os.killpg(pgid, signal.SIGCONT)
+                if self.process:
+                    pgid = os.getpgid(self.process.pid)
+                    os.killpg(pgid, signal.SIGCONT)
                 self.resumed.emit()
                 self.status.emit("▶ Resuming...")
                 print("▶️ Video download resumed")
@@ -647,6 +914,22 @@ class VideoWorker(QThread):
             if is_playlist_info(info) and not playlist_entries(info):
                 self.finished.emit(False, "This playlist has no downloadable videos")
                 return
+            # Single videos: include the best available total size in the info
+            # shown by the add dialog / progress dialog. yt-dlp omits it for
+            # direct media URLs, so fall back to an HTTP Content-Length probe.
+            if isinstance(info, dict) and not is_playlist_info(info):
+                computed_size = extract_info_size(info)
+                if computed_size <= 0:
+                    probe_url = info.get("url")
+                    if isinstance(probe_url, str) and probe_url:
+                        computed_size = probe_url_size(
+                            probe_url,
+                            headers=info.get("http_headers"),
+                            proxy_url=self.proxy_url,
+                            verify_ssl=self.verify_ssl,
+                        )
+                if computed_size > 0:
+                    info["filesize"] = computed_size
             self._title = info.get("title") or None
             self.progress.emit(100)
             self.info_fetched.emit(info)
@@ -797,8 +1080,14 @@ class VideoWorker(QThread):
                 env=env,
                 start_new_session=True,
             )
+            if self.is_paused:
+                try:
+                    os.killpg(os.getpgid(self.process.pid), signal.SIGSTOP)
+                except Exception as e:
+                    print(f"Pause-on-start error: {e}")
 
             error_lines = []
+            tracker = _YtDlpProgressTracker()
 
             for line in self.process.stdout:
                 if self.is_cancelled:
@@ -809,18 +1098,27 @@ class VideoWorker(QThread):
                 error_lines.append(line.rstrip())
 
                 if "[download]" in line:
-                    percent_match = re.search(r"(\d+\.?\d*)%", line)
-                    if percent_match:
-                        percent = float(percent_match.group(1))
+                    details = tracker.feed(line)
+                    if not details:
+                        continue
+
+                    if "total" in details and "completed" in details:
+                        self._file_size = details["total"]
+                        self.progress_details.emit(
+                            details["total"],
+                            details["completed"],
+                            details.get("percent", 0),
+                        )
+
+                    percent = details.get("percent")
+                    if percent is not None:
                         if percent > 0 and percent != self._last_progress:
                             self._last_progress = percent
                             self.progress.emit(int(percent))
 
-                    speed_match = re.search(r"([\d.]+\s*[KM]?i?B/s)", line)
-                    eta_match = re.search(r"ETA\s+([\d:]+|\w+)", line)
-                    speed = speed_match.group(1) if speed_match else ""
-                    eta = eta_match.group(1) if eta_match else ""
-                    if speed and eta:
+                    speed = details.get("speed", "")
+                    eta = details.get("eta", "")
+                    if speed or eta:
                         self.speed_eta.emit(speed, eta)
 
             self.process.wait()
@@ -838,6 +1136,24 @@ class VideoWorker(QThread):
                 return
 
             if self.process.returncode == 0:
+                final_total = self._file_size or tracker.total_size or 0
+                if final_total <= 0:
+                    # Last-resort: the final produced file is on disk now.
+                    # Temp intermediates have already been cleaned up.
+                    try:
+                        sizes = [
+                            p.stat().st_size
+                            for p in self._produced_paths
+                            if p.exists() and p.is_file()
+                        ]
+                        if sizes:
+                            final_total = sum(sizes)
+                    except OSError:
+                        final_total = 0
+                self.final_size = final_total
+                if final_total > 0:
+                    self._file_size = final_total
+                    self.progress_details.emit(final_total, final_total, 100)
                 self.progress.emit(100)
                 self.status.emit("✅ Download completed!")
                 self.speed_eta.emit("", "")

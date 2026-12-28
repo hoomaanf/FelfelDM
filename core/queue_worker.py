@@ -63,13 +63,19 @@ class QueueOperationWorker(QThread):
         resumed_count = 0
 
         # ===== Video =====
+        # Resume requests only mark items as desired-running; the backend
+        # scheduler enforces each queue's max_concurrent limit and starts
+        # workers in chronological order.
         for download_id in video_ids:
             real_status = self._all_downloads.get(download_id, {}).get("status", "")
-            if real_status == "paused":
-                self.worker.resume_video_download(download_id)
-                self.download_status_changed.emit(download_id, "downloading")
-                resumed_count += 1
-                self.status_update.emit(f"Resuming video: {download_id[:8]}...")
+            if real_status in ("completed", "complete"):
+                continue
+            self.worker.resume_video_download(download_id)
+            self.download_status_changed.emit(download_id, "downloading")
+            resumed_count += 1
+            self.status_update.emit(f"Resuming video: {download_id[:8]}...")
+        if video_ids and hasattr(self.worker, "_schedule_video_downloads"):
+            self.worker._schedule_video_downloads()
 
         # ===== Normal =====
         if normal_ids:

@@ -108,7 +108,26 @@ class LifecycleMixin:
                         if url:
                             name = url.split("/")[-1].split("?")[0]
 
-                    if info_status in ["complete", "completed"]:
+                    if download_type == "video":
+                        # Video downloads are managed by yt-dlp workers, not
+                        # aria2; they never have an aria2_gid. Restore them as
+                        # paused (the backend loads them paused too) instead
+                        # of mislabelling them as dead aria2 GIDs.
+                        if info_status in ["complete", "completed"]:
+                            final_status = "complete"
+                        else:
+                            final_status = "paused"
+                        if total_length <= 0:
+                            saved_video = (
+                                self.store.get_video_download(download_id) or {}
+                            )
+                            try:
+                                total_length = int(
+                                    saved_video.get("total_size", 0) or 0
+                                )
+                            except (TypeError, ValueError):
+                                total_length = 0
+                    elif info_status in ["complete", "completed"]:
                         final_status = "complete"
                     elif aria2_gid and aria2_gid in live_gids:
 

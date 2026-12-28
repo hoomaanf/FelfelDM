@@ -64,6 +64,7 @@ class BackendWorker(QThread):
     MAX_PARALLEL_SIZE_FETCHES = 3
 
     video_progress = pyqtSignal(str, int)
+    video_progress_details = pyqtSignal(str, object, object, int)
     video_status = pyqtSignal(str, str)
     video_speed = pyqtSignal(str, str, str)
     video_finished = pyqtSignal(str, bool, str)
@@ -543,6 +544,8 @@ class BackendWorker(QThread):
                             "speed": info.get("speed", ""),
                             "eta": info.get("eta", ""),
                             "total_size": info.get("total_size", 0),
+                            "completed_bytes": info.get("completed_bytes", 0),
+                            "size_checked": bool(info.get("size_checked", False)),
                         }
                     )
         except Exception as e:
@@ -1039,10 +1042,9 @@ class BackendWorker(QThread):
 
     def add_video_download(self, download_data: dict) -> str:
         download_id = download_data.get("id") or str(uuid.uuid4())
+        requested_status = download_data.get("status")
         existing = self.store.get_video_download(download_id)
         if existing:
-            requested_status = download_data.get("status")
-
             print(f"📦 [ADD] Download already exists: {download_id}")
             with self.video_lock:
                 # Merge the persisted record into memory, but never let a
@@ -1051,40 +1053,55 @@ class BackendWorker(QThread):
                 # has marked "paused" (it was only flipped in the UI), so
                 # copying that status verbatim made _start_video_download
                 # bail out and the download never actually began.
+                runtime_item = self.video_downloads.get(download_id) or {}
                 merged = dict(existing)
                 if requested_status:
-                    merged["status"] = requested_status
+                    if (
+                        existing.get("status") == "completed"
+                        and requested_status != "completed"
+                    ):
+                        # A completed download must not be silently revived,
+                        # which would bypass the completed guards.
+                        merged["status"] = "completed"
+                    else:
+                        merged["status"] = requested_status
+                # Keep live-only fields that the store doesn't persist.
+                for key in ("speed", "eta", "status_text"):
+                    if runtime_item.get(key) and not merged.get(key):
+                        merged[key] = runtime_item[key]
                 self.video_downloads[download_id] = merged
                 self.video_gids.add(download_id)
-                total_size = merged.get("total_size", 0)
+                total_size = int(merged.get("total_size", 0) or 0)
                 status = merged.get("status", "paused")
+                size_known = total_size > 0 or bool(merged.get("size_checked"))
 
-            # Always resolve the size so the table can display it. Whether the
-            # download then *starts* is decided in _on_video_size_fetched(),
-            # which only auto-starts when the status is "downloading" -- so a
-            # queued (paused) item gets its size without starting, and a Start
-            # request begins as soon as the size is known.
-            #
-            # Gating this on `status == "downloading"` (as an earlier version
-            # did) meant an item added to a paused queue never had its size
-            # fetched at all, leaving "Getting size..." forever.
-            if total_size > 0:
-                if status == "downloading":
-                    self._start_video_download(download_id)
-            else:
+            if existing.get("status") != status:
+                self.store.update_video_status(download_id, status)
+
+            # A start request must actually enter the scheduler. Paused queue
+            # items still get their size resolved so the table stops showing
+            # "Getting size...", but stay out of the runnable list.
+            if status == "downloading":
+                self._start_video_download(download_id)
+            elif status == "paused" and not size_known:
                 self._fetch_video_size(download_id)
             return download_id
 
+        initial_status = requested_status or "paused"
+        if initial_status not in ("paused", "downloading"):
+            initial_status = "paused"
         download_item = {
             "id": download_id,
             "url": download_data["url"],
             "save_path": download_data["save_path"],
             "download_type": "video",
-            "status": "paused",
+            "status": initial_status,
             "progress": 0,
             "speed": "",
             "eta": "",
             "total_size": 0,
+            "completed_bytes": 0,
+            "size_checked": False,
             "yt_options": download_data.get("yt_options", {}),
             "proxy": download_data.get("proxy"),
             "queue_id": download_data.get("queue_id"),
@@ -1096,63 +1113,79 @@ class BackendWorker(QThread):
         with self.video_lock:
             self.video_downloads[download_id] = download_item
             self.video_gids.add(download_id)
-        self._fetch_video_size(download_id)
+        if initial_status == "downloading":
+            self._start_video_download(download_id)
+        else:
+            self._fetch_video_size(download_id)
         return download_id
 
     def _fetch_video_size(self, download_id: str):
+        size_worker = None
         with self.video_lock:
             if download_id not in self.video_downloads:
                 return
             item = self.video_downloads[download_id]
-            if item.get("total_size", 0) > 0:
+            if (
+                int(item.get("total_size", 0) or 0) > 0
+                or item.get("size_checked")
+            ):
                 return
 
-            # One size fetch per download. Without this guard a second
-            # request (e.g. add-to-paused-queue then Start) started another
-            # yt-dlp metadata process and orphaned the first worker.
-            existing_worker = self._size_workers.get(download_id)
-            if existing_worker is not None and existing_worker.isRunning():
+            # One size fetch per download. The map entry is inserted before
+            # the thread starts and removed only when its result arrives, so
+            # two callers cannot start duplicate metadata processes.
+            if download_id in self._size_workers:
                 print(f"⏭️ [SIZE] Already fetching size for {download_id}")
                 return
-
-            running = sum(1 for w in self._size_workers.values() if w.isRunning())
-            if running >= self.MAX_PARALLEL_SIZE_FETCHES:
-                if download_id not in self._size_pending:
-                    self._size_pending.append(download_id)
+            if download_id in self._size_pending:
+                print(f"⏭️ [SIZE] Already queued for size fetch: {download_id}")
                 return
 
-            url = item["url"]
-            save_path = item["save_path"]
-            format_type = item.get("yt_options", {}).get("format", "mp4")
-            cookie_file = item.get("yt_options", {}).get("cookies_path")
-            proxy_url = item.get("proxy")
+            if len(self._size_workers) >= self.MAX_PARALLEL_SIZE_FETCHES:
+                self._size_pending.append(download_id)
+                return
 
-        format_id = item.get("yt_options", {}).get("format_id")
-        quality = item.get("yt_options", {}).get("quality", "best")
-        yt_opts = item.get("yt_options", {})
-        size_worker = VideoWorker(
-            url=url,
-            output_path=save_path,
-            format_type=format_type,
-            cookie_file=cookie_file,
-            proxy_url=proxy_url,
-            format_id=format_id,
-            quality=quality,
-            format_spec=yt_opts.get("format_spec"),
-            title=yt_opts.get("title"),
-            download_id=download_id,
-            verify_ssl=self._yt_verify_ssl(),
-        )
-
-        size_worker.size_fetched.connect(
-            lambda size, w=size_worker: self._on_video_size_fetched(
-                download_id, size, w
+            yt_opts = item.get("yt_options", {})
+            size_worker = VideoWorker(
+                url=item["url"],
+                output_path=item["save_path"],
+                format_type=yt_opts.get("format", "mp4"),
+                cookie_file=yt_opts.get("cookies_path"),
+                proxy_url=item.get("proxy"),
+                format_id=yt_opts.get("format_id"),
+                quality=yt_opts.get("quality", "best"),
+                format_spec=yt_opts.get("format_spec"),
+                title=yt_opts.get("title"),
+                download_id=download_id,
+                verify_ssl=self._yt_verify_ssl(),
             )
-        )
-        size_worker.is_fetching_size = True
-        size_worker.start()
-        self._size_workers[download_id] = size_worker
-        print(f"📏 [SIZE] Worker started for: {download_id}")
+            size_worker.size_fetched.connect(
+                lambda size, w=size_worker: self._on_video_size_fetched(
+                    download_id, size, w
+                )
+            )
+            size_worker.is_fetching_size = True
+            # Reserve the slot while still holding the lock, before start().
+            self._size_workers[download_id] = size_worker
+
+        try:
+            size_worker.start()
+            print(f"📏 [SIZE] Worker started for: {download_id}")
+        except Exception as e:
+            with self.video_lock:
+                if self._size_workers.get(download_id) is size_worker:
+                    self._size_workers.pop(download_id, None)
+                # Do not leave the queue head stuck forever waiting for a
+                # metadata worker that never started.
+                item = self.video_downloads.get(download_id)
+                if item is not None:
+                    item["size_checked"] = True
+                    self.store.update_video_download(
+                        download_id, {"size_checked": True}
+                    )
+            print(f"❌ [SIZE] Could not start size worker for {download_id}: {e}")
+            self._drain_size_pending()
+            self._schedule_video_downloads()
 
     def _on_video_size_fetched(self, download_id: str, size: int, source=None):
         print(f"📏 [SIZE] Received size for {download_id}: {size} bytes")
@@ -1160,41 +1193,52 @@ class BackendWorker(QThread):
         # The size fetcher reports 0 on failure and 1 when yt-dlp answered
         # but gave no size. Neither is a real size: normalise to 0 so the UI
         # shows "Unknown" instead of "1 B".
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            size = 0
         if size <= 1:
             size = 0
 
-        should_auto_start = False
+        effective_size = size
         with self.video_lock:
             if download_id in self.video_downloads:
                 item = self.video_downloads[download_id]
-                self.video_downloads[download_id]["total_size"] = size
+                old_total = int(item.get("total_size", 0) or 0)
+                # Progress details may already have revealed the authoritative
+                # total while this metadata fetch was in flight. Only fill an
+                # unknown size; never overwrite a known total with the
+                # metadata estimate (which can be approximate) or erase it.
+                if old_total <= 0:
+                    item["total_size"] = size
+                    updates = {"total_size": size, "size_checked": True}
+                else:
+                    updates = {"size_checked": True}
+                item["size_checked"] = True
+
                 # The size was asked for once. A result of 0 means "unknown"
                 # (failed, or the site gives no size), NOT "ask again":
                 # without this flag a failing fetch looped forever, because
                 # starting a download with total_size == 0 fetches the size.
-                self.video_downloads[download_id]["size_checked"] = True
+                effective_size = int(item.get("total_size", 0) or 0)
+                if effective_size > 0:
+                    completed = int(item.get("completed_bytes", 0) or 0)
+                    if completed > 0:
+                        completed = min(completed, effective_size)
+                        percent = max(
+                            0, min(100, int(completed * 100 / effective_size))
+                        )
+                        item["completed_bytes"] = completed
+                        item["progress"] = percent
+                        updates["completed_bytes"] = completed
+                        updates["progress"] = percent
+                if old_total != effective_size or "size_checked" in updates:
+                    updates["total_size"] = effective_size
+                self.store.update_video_download(download_id, updates)
+            # If the download was cancelled while the fetch was in flight,
+            # nothing to update; still release the worker below.
 
-                current_status = item.get("status", "paused")
-                worker_exists = download_id in self.video_workers
-
-                if current_status == "downloading" and not worker_exists:
-                    should_auto_start = True
-                    self.store.update_video_download(
-                        download_id,
-                        {"total_size": size},
-                    )
-                else:
-                    self.video_downloads[download_id]["status"] = "paused"
-                    self.store.update_video_download(
-                        download_id,
-                        {"total_size": size, "status": "paused"},
-                    )
-
-        self.video_size_fetched.emit(download_id, size)
-
-        if should_auto_start:
-            print(f"🎬 [SIZE] Auto-starting download after size fetch: {download_id}")
-            self._start_video_download(download_id)
+        self.video_size_fetched.emit(download_id, effective_size)
 
         # Release the worker that produced this result. Never wait() for it
         # here: this runs on the UI thread and the thread is only a moment
@@ -1210,145 +1254,152 @@ class BackendWorker(QThread):
         self._size_finishing = [w for w in self._size_finishing if w.isRunning()]
 
         self._drain_size_pending()
+        # Resolve the queue head that was waiting for this size, fill any
+        # slot that just became usable, or continue after an unknown size.
+        self._schedule_video_downloads()
 
-    def _start_video_download(self, download_id: str):
-        with self.video_lock:
-            if download_id not in self.video_downloads:
-                print(f"❌ [START] download_id not in video_downloads")
-                return
-            item = self.video_downloads[download_id]
-            total_size = item.get("total_size", 0)
-            status = item.get("status", "paused")
-
-            print(f"🔍 [START] total_size={total_size}, status={status}")
-            print(f"🔍 [START] worker exists: {download_id in self.video_workers}")
-
-            if download_id in self.video_workers:
-                print(f"⏭️ [START] Worker already exists for {download_id}")
-                return
-
-            size_known = total_size > 0 or bool(item.get("size_checked"))
-            if not size_known:
-                print(f"⚠️ [START] total_size is 0, will fetch size")
-            else:
-                if status == "completed":
-                    print(f"⏭️ [START] Status is completed, skipping")
-                    return
-                url = item["url"]
-                save_path = item["save_path"]
-                format_type = item.get("yt_options", {}).get("format", "mp4")
-                cookie_file = item.get("yt_options", {}).get("cookies_path")
-                proxy_url = item.get("proxy")
-
-        if not size_known:
-            self._fetch_video_size(download_id)
-            return
-
-        with self.video_lock:
-            must_wait = not self._video_slot_free(download_id)
-            if must_wait and download_id not in self._video_pending:
-                self._video_pending.append(download_id)
-        if must_wait:
-            print(f"⏳ [START] Waiting for a free slot: {download_id}")
-            self._on_video_status(download_id, "⏳ Waiting for a free slot...")
-            return
-
-        print(f"🔨 [START] Creating VideoWorker for {download_id}")
-        format_id = item.get("yt_options", {}).get("format_id")
-        quality = item.get("yt_options", {}).get("quality", "best")
-        yt_opts = item.get("yt_options", {})
+    def _create_video_worker(self, download_id: str, item: dict) -> VideoWorker:
+        yt_opts = item.get("yt_options", {}) or {}
         worker = VideoWorker(
-            url=url,
-            output_path=save_path,
-            format_type=format_type,
-            cookie_file=cookie_file,
-            proxy_url=proxy_url,
-            format_id=format_id,
-            quality=quality,
+            url=item["url"],
+            output_path=item["save_path"],
+            format_type=yt_opts.get("format", "mp4"),
+            cookie_file=yt_opts.get("cookies_path"),
+            proxy_url=item.get("proxy"),
+            format_id=yt_opts.get("format_id"),
+            quality=yt_opts.get("quality", "best"),
             format_spec=yt_opts.get("format_spec"),
             title=yt_opts.get("title"),
             download_id=download_id,
             verify_ssl=self._yt_verify_ssl(),
         )
-        worker.progress.connect(lambda p: self._on_video_progress(download_id, p))
-        worker.status.connect(lambda s: self._on_video_status(download_id, s))
-        worker.speed_eta.connect(lambda s, e: self._on_video_speed(download_id, s, e))
-        worker.finished.connect(
-            lambda success, msg: self._on_video_finished(download_id, success, msg)
+        worker.progress.connect(
+            lambda p, d=download_id: self._on_video_progress(d, p)
         )
-        with self.video_lock:
-            self.video_workers[download_id] = worker
-            if download_id in self.video_downloads:
-                self.video_downloads[download_id]["status"] = "downloading"
-                self.store.update_video_status(download_id, "downloading")
-        self.video_status.emit(download_id, "downloading")
-        print(f"▶️ [START] Calling worker.start() for {download_id}")
-        worker.start()
-        print(f"🎬 Video download started: {download_id}")
+        worker.progress_details.connect(
+            lambda total, completed, pct, d=download_id: self._on_video_progress_details(
+                d, total, completed, pct
+            )
+        )
+        worker.status.connect(
+            lambda s, d=download_id: self._on_video_status(d, s)
+        )
+        worker.speed_eta.connect(
+            lambda s, e, d=download_id: self._on_video_speed(d, s, e)
+        )
+        worker.finished.connect(
+            lambda success, msg, d=download_id, w=worker: self._on_video_finished(
+                d, success, msg, w
+            )
+        )
+        return worker
 
-    def _resume_video_download(self, item: dict):
-        download_id = item["id"]
-        yt_options = item.get("yt_options", {})
-        worker = VideoWorker(
-            url=item["url"],
-            output_path=item["save_path"],
-            format_type=yt_options.get("format", "mp4"),
-            cookie_file=yt_options.get("cookies_path"),
-            proxy_url=item.get("proxy"),
-            format_id=yt_options.get("format_id"),
-            quality=yt_options.get("quality", "best"),
-            format_spec=yt_options.get("format_spec"),
-            title=yt_options.get("title"),
-            download_id=download_id,
-            verify_ssl=self._yt_verify_ssl(),
-        )
-        worker.progress.connect(lambda p: self._on_video_progress(download_id, p))
-        worker.status.connect(lambda s: self._on_video_status(download_id, s))
-        worker.speed_eta.connect(lambda s, e: self._on_video_speed(download_id, s, e))
-        worker.finished.connect(
-            lambda success, msg: self._on_video_finished(download_id, success, msg)
-        )
-        self.video_workers[download_id] = worker
-        item["status"] = "downloading"
-        self.store.update_video_status(download_id, "downloading")
-        worker.start()
-        print(f"🎬 Video download resumed: {download_id}")
+    def _start_video_download(self, download_id: str):
+        """Mark a Video download as desired-running and enter the scheduler."""
+        worker = None
+        with self.video_lock:
+            item = self.video_downloads.get(download_id)
+            if item is None:
+                print("❌ [START] download_id not in video_downloads")
+                return
+            if item.get("status") == "completed":
+                print("⏭️ [START] Status is completed, skipping")
+                return
+
+            worker = self.video_workers.get(download_id)
+            if worker is not None and worker.isFinished():
+                # A worker whose thread already exited but whose finished
+                # signal has not been handled yet: drop it rather than
+                # blocking a fresh start forever.
+                self.video_workers.pop(download_id, None)
+                worker = None
+            if item.get("status") != "downloading":
+                item["status"] = "downloading"
+                self.store.update_video_status(download_id, "downloading")
+            if item.get("error_message"):
+                item["error_message"] = ""
+                self.store.update_video_download(
+                    download_id, {"error_message": ""}, flush=False
+                )
+            was_paused = bool(getattr(worker, "is_paused", False)) if worker else False
+
+        if worker is not None:
+            # A paused process still owns its slot. Resuming it is the same
+            # download and must not create a second worker.
+            if was_paused:
+                try:
+                    worker.resume()
+                except Exception as e:
+                    print(f"⚠️ [RESUME] Could not resume {download_id}: {e}")
+            self.video_status.emit(download_id, "downloading")
+            return
+
+        self._schedule_video_downloads()
 
     def pause_video_download(self, download_id: str):
         print(f"⏸️ [Worker] Pausing: {download_id}")
         worker = None
+        exists = False
         with self.video_lock:
             if download_id in self._video_pending:
-                # Never started: just take it off the waiting list.
                 self._video_pending.remove(download_id)
-                if download_id in self.video_downloads:
-                    self.video_downloads[download_id]["status"] = "paused"
-                    self.store.update_video_status(download_id, "paused")
-                self.video_status.emit(download_id, "paused")
+            item = self.video_downloads.get(download_id)
+            if item is None:
                 return
-            if download_id in self.video_workers:
-                worker = self.video_workers[download_id]
-        if worker and worker.is_running():
+            if item.get("status") in ("completed", "error"):
+                # A late UI pause must not revert a terminal state (and there
+                # is no running worker left to pause anyway).
+                return
+            exists = True
+            item["status"] = "paused"
+            self.store.update_video_status(download_id, "paused")
+            worker = self.video_workers.get(download_id)
+            if worker is not None and not worker.isRunning():
+                # Reserved by the scheduler but not started yet (or already
+                # finished). Remove the reservation so it is not counted.
+                self.video_workers.pop(download_id, None)
+                worker = None
+
+        if worker is not None:
             worker.pause()
-            with self.video_lock:
-                if download_id in self.video_downloads:
-                    self.video_downloads[download_id]["status"] = "paused"
-                    self.store.update_video_status(download_id, "paused")
+        if exists:
             self.video_status.emit(download_id, "paused")
+        # If a waiting item was paused, a later chronological item may now
+        # be eligible for the freed slot.
+        self._schedule_video_downloads()
 
     def resume_video_download(self, download_id: str):
         print(f"▶️ [Worker] Resuming: {download_id}")
         worker = None
         with self.video_lock:
-            if download_id in self.video_workers:
-                worker = self.video_workers[download_id]
-        if worker and worker.is_running():
-            worker.resume()
-            with self.video_lock:
-                if download_id in self.video_downloads:
-                    self.video_downloads[download_id]["status"] = "downloading"
-                    self.store.update_video_status(download_id, "downloading")
-            self.video_status.emit(download_id, "downloading")
+            item = self.video_downloads.get(download_id)
+            if item is None:
+                return
+            if item.get("status") == "completed":
+                return
+            if item.get("status") != "downloading":
+                item["status"] = "downloading"
+                self.store.update_video_status(download_id, "downloading")
+            worker = self.video_workers.get(download_id)
+            if worker is not None and worker.isFinished():
+                self.video_workers.pop(download_id, None)
+                worker = None
+
+        if worker is not None:
+            if worker.is_running():
+                was_paused = bool(getattr(worker, "is_paused", False))
+                if was_paused:
+                    try:
+                        worker.resume()
+                    except Exception as e:
+                        print(f"⚠️ [RESUME] Could not resume {download_id}: {e}")
+                self.video_status.emit(download_id, "downloading")
+                return
+            # Registered but not started yet: the scheduler will start it.
+            self._schedule_video_downloads()
+            return
+
+        self._schedule_video_downloads()
 
     def cancel_video_download(self, download_id: str):
         """Cancel a Video download and safely remove only its own files.
@@ -1421,6 +1472,10 @@ class BackendWorker(QThread):
             )
 
         with self.video_lock:
+            if download_id in self._video_pending:
+                self._video_pending.remove(download_id)
+            if download_id in self._size_pending:
+                self._size_pending.remove(download_id)
             if download_id in self.video_downloads:
                 del self.video_downloads[download_id]
             self.video_gids.discard(download_id)
@@ -1432,6 +1487,8 @@ class BackendWorker(QThread):
                 except Exception as e:
                     print(f"⚠️ [Worker] Could not stop size worker: {e}")
 
+        self._drain_size_pending()
+        self._schedule_video_downloads()
         print(
             f"🗑️ [Worker] Video download cancelled and its files deleted: "
             f"{download_id}"
@@ -1492,6 +1549,10 @@ class BackendWorker(QThread):
         print(f"🗑️ [Worker] Cancelling Video download without delete: {download_id}")
         worker = None
         with self.video_lock:
+            if download_id in self._video_pending:
+                self._video_pending.remove(download_id)
+            if download_id in self._size_pending:
+                self._size_pending.remove(download_id)
             if download_id in self.video_workers:
                 worker = self.video_workers[download_id]
                 del self.video_workers[download_id]
@@ -1512,14 +1573,89 @@ class BackendWorker(QThread):
                 except Exception as e:
                     print(f"⚠️ [Worker] Could not stop size worker: {e}")
 
+        self._drain_size_pending()
+        self._schedule_video_downloads()
         print(f"🗑️ [Worker] Video download cancelled (files kept): {download_id}")
 
     def _on_video_progress(self, download_id: str, progress: int):
+        try:
+            progress = max(0, min(100, int(progress)))
+        except (TypeError, ValueError):
+            progress = 0
         with self.video_lock:
             if download_id in self.video_downloads:
-                self.video_downloads[download_id]["progress"] = progress
-                self.store.update_video_progress(download_id, progress)
+                item = self.video_downloads[download_id]
+                item["progress"] = progress
+                total_size = int(item.get("total_size", 0) or 0)
+                updates = {"progress": progress}
+                if total_size > 0:
+                    # A progress_details update normally ran just before this
+                    # legacy signal with the exact byte count. Never replace
+                    # it with the lossy percentage-derived estimate.
+                    completed = max(
+                        int(item.get("completed_bytes", 0) or 0),
+                        int(total_size * progress / 100),
+                    )
+                    completed = min(completed, total_size)
+                    item["completed_bytes"] = completed
+                    updates["completed_bytes"] = completed
+                self.store.update_video_download(download_id, updates, flush=False)
         self.video_progress.emit(download_id, progress)
+
+    def _on_video_progress_details(
+        self,
+        download_id: str,
+        total_bytes,
+        completed_bytes,
+        percent,
+    ):
+        try:
+            total = int(total_bytes or 0)
+        except (TypeError, ValueError):
+            total = 0
+        try:
+            completed = int(completed_bytes or 0)
+        except (TypeError, ValueError):
+            completed = 0
+        try:
+            percent = max(0, min(100, int(percent or 0)))
+        except (TypeError, ValueError):
+            percent = 0
+
+        size_changed = False
+        updated = False
+        with self.video_lock:
+            item = self.video_downloads.get(download_id)
+            if item is not None:
+                updates = {}
+                old_total = int(item.get("total_size", 0) or 0)
+                if total > 0:
+                    if total != old_total:
+                        item["total_size"] = total
+                        updates["total_size"] = total
+                        size_changed = True
+                    if not item.get("size_checked"):
+                        item["size_checked"] = True
+                        updates["size_checked"] = True
+                elif old_total > 0:
+                    total = old_total
+
+                if total > 0:
+                    completed = max(0, min(completed, total))
+                    percent = max(0, min(100, int(completed * 100 / total)))
+                    item["completed_bytes"] = completed
+                    updates["completed_bytes"] = completed
+                item["progress"] = percent
+                updates["progress"] = percent
+                self.store.update_video_download(
+                    download_id, updates, flush=size_changed
+                )
+                updated = True
+
+        if updated:
+            self.video_progress_details.emit(
+                download_id, total, completed, percent
+            )
 
     def _on_video_status(self, download_id: str, status: str):
         with self.video_lock:
@@ -1534,36 +1670,90 @@ class BackendWorker(QThread):
                 self.video_downloads[download_id]["eta"] = eta
         self.video_speed.emit(download_id, speed, eta)
 
-    def _on_video_finished(self, download_id: str, success: bool, message: str):
+    def _on_video_finished(
+        self,
+        download_id: str,
+        success: bool,
+        message: str,
+        source=None,
+    ):
         print(
             f"🎬 [Worker] Video download finished: {download_id} - Success: {success} - Message: {message}"
         )
-        if "cancelled" in message.lower() or "cancel" in message.lower():
-            with self.video_lock:
-                if download_id in self.video_downloads:
-                    del self.video_downloads[download_id]
-                if download_id in self.video_workers:
-                    del self.video_workers[download_id]
-                self.video_gids.discard(download_id)
-            self._start_next_pending_video()
+        is_cancel = "cancel" in (message or "").lower()
+        stale = False
+        with self.video_lock:
+            current = self.video_workers.get(download_id)
+            if source is not None and current is not None and current is not source:
+                # A newer worker owns this download now; an old worker's
+                # late finished signal must not overwrite its state.
+                stale = True
+            else:
+                if download_id in self._video_pending:
+                    self._video_pending.remove(download_id)
+                if download_id in self._size_pending:
+                    self._size_pending.remove(download_id)
+                if current is source or source is None:
+                    if download_id in self.video_workers:
+                        del self.video_workers[download_id]
+                if is_cancel:
+                    if download_id in self.video_downloads:
+                        del self.video_downloads[download_id]
+                    self.video_gids.discard(download_id)
+                else:
+                    item = self.video_downloads.get(download_id)
+                    if item is not None:
+                        if success:
+                            item["status"] = "completed"
+                            item["progress"] = 100
+                            total = int(item.get("total_size", 0) or 0)
+                            completed = int(item.get("completed_bytes", 0) or 0)
+                            if total <= 0:
+                                worker_size = int(
+                                    getattr(source, "final_size", 0) or 0
+                                )
+                                if worker_size > 0:
+                                    total = worker_size
+                                    item["total_size"] = total
+                            if total <= 0 and completed > 0:
+                                total = completed
+                                item["total_size"] = total
+                            if total > 0:
+                                item["completed_bytes"] = total
+                            item["completed_at"] = datetime.now().isoformat()
+                            item["error_message"] = ""
+                            self.store.update_video_download(
+                                download_id,
+                                {
+                                    "status": "completed",
+                                    "progress": 100,
+                                    "total_size": item.get("total_size", 0),
+                                    "completed_bytes": item.get("completed_bytes", 0),
+                                    "completed_at": item["completed_at"],
+                                    "error_message": "",
+                                },
+                            )
+                        else:
+                            item["status"] = "error"
+                            item["error_message"] = message
+                            self.store.update_video_download(
+                                download_id,
+                                {
+                                    "status": "error",
+                                    "error_message": message,
+                                },
+                            )
+                    self.video_gids.discard(download_id)
+
+        if stale:
+            return
+        if is_cancel:
+            self._schedule_video_downloads()
             return
 
-        with self.video_lock:
-            if download_id in self.video_downloads:
-                if success:
-                    self.video_downloads[download_id]["status"] = "completed"
-                    self.video_downloads[download_id]["progress"] = 100
-                    self.store.update_video_status(download_id, "completed")
-                else:
-                    self.video_downloads[download_id]["status"] = "error"
-                    self.video_downloads[download_id]["error_message"] = message
-                    self.store.update_video_status(download_id, "error")
-            if download_id in self.video_workers:
-                del self.video_workers[download_id]
-            self.video_gids.discard(download_id)
-
         self.video_finished.emit(download_id, success, message)
-        self._start_next_pending_video()
+        # Free-slot scheduling: start the next eligible item automatically.
+        self._schedule_video_downloads()
 
     def _video_slot_limit(self, item: dict) -> int:
         """Max simultaneous Video downloads for the queue `item` belongs to.
@@ -1584,54 +1774,181 @@ class BackendWorker(QThread):
     def _video_slot_free(self, download_id: str) -> bool:
         """True if `download_id` may start now. Caller must hold video_lock.
 
-        Only downloads of the same queue compete for its slots, so a busy
-        queue never blocks another one.
+        A registered worker reserves its queue slot even if its thread has
+        not entered run() yet, which prevents two near-simultaneous starts
+        from both seeing a free slot. Only downloads of the same queue
+        compete for its slots, so a busy queue never blocks another one.
         """
         item = self.video_downloads.get(download_id) or {}
         queue_name = item.get("queue_id")
-        active = 0
-        for wid, w in self.video_workers.items():
-            if not w.is_running():
-                continue
-            if (self.video_downloads.get(wid) or {}).get("queue_id") == queue_name:
-                active += 1
+        active = sum(
+            1
+            for wid in self.video_workers
+            if (self.video_downloads.get(wid) or {}).get("queue_id") == queue_name
+        )
         return active < self._video_slot_limit(item)
 
-    def _start_next_pending_video(self):
-        """Start waiting downloads whose queue has a free slot."""
-        while True:
-            nxt = None
+    def _ordered_video_download_ids(self):
+        """All Video download ids in queue/chronological insertion order."""
+        ordered = []
+        seen = set()
+        for q in self.store.queues:
+            for did in q.downloads:
+                if did in self.video_downloads and did not in seen:
+                    ordered.append(did)
+                    seen.add(did)
+        for did in list(self.video_downloads.keys()):
+            if did not in seen:
+                ordered.append(did)
+                seen.add(did)
+        return ordered
+
+    def _schedule_video_downloads(self):
+        """Fill every queue's free Video slots in insertion order.
+
+        Safe to call repeatedly and concurrently: candidates are reserved in
+        ``video_workers`` while holding ``video_lock`` before any worker is
+        started. Newly added active items, finished/errored/cancelled workers
+        and size-fetch completions all funnel through here, so no full-queue
+        restart is ever needed.
+        """
+        fetch_sizes = []
+        workers_to_start = []
+        error_finishes = []
+
+        with self.video_lock:
+            # Drop stale pending entries and preserve insertion order.
+            clean_pending = []
+            for did in self._video_pending:
+                item = self.video_downloads.get(did)
+                if (
+                    item is not None
+                    and item.get("status") == "downloading"
+                    and did not in self.video_workers
+                    and did not in clean_pending
+                ):
+                    clean_pending.append(did)
+            self._video_pending = clean_pending
+
+            active_by_queue = {}
+            for wid in self.video_workers:
+                qname = (self.video_downloads.get(wid) or {}).get("queue_id")
+                active_by_queue[qname] = active_by_queue.get(qname, 0) + 1
+
+            blocked_queues = set()
+            for did in self._ordered_video_download_ids():
+                item = self.video_downloads.get(did)
+                if item is None or item.get("status") != "downloading":
+                    continue
+                if did in self.video_workers:
+                    continue
+
+                qname = item.get("queue_id")
+                limit = self._video_slot_limit(item)
+                active = active_by_queue.get(qname, 0)
+
+                total_size = int(item.get("total_size", 0) or 0)
+                size_ready = total_size > 0 or bool(item.get("size_checked"))
+                if not size_ready and (
+                    did not in self._size_workers
+                    and did not in self._size_pending
+                    and did not in fetch_sizes
+                ):
+                    # Metadata fetching has its own bounded pool, so resolve
+                    # sizes for waiting queue items too instead of showing
+                    # "Getting size..." until a download slot frees up.
+                    fetch_sizes.append(did)
+
+                if active >= limit or qname in blocked_queues:
+                    if did not in self._video_pending:
+                        self._video_pending.append(did)
+                    continue
+
+                if not size_ready:
+                    # Keep strict queue order: later items in this queue wait
+                    # until this item's metadata resolves.
+                    if did not in self._video_pending:
+                        self._video_pending.append(did)
+                    blocked_queues.add(qname)
+                    continue
+
+                try:
+                    worker = self._create_video_worker(did, item)
+                except Exception as e:
+                    item["status"] = "error"
+                    item["error_message"] = str(e)
+                    self.store.update_video_download(
+                        did,
+                        {"status": "error", "error_message": str(e)},
+                    )
+                    error_finishes.append((did, False, str(e)))
+                    continue
+
+                # Reserve before releasing the lock so a concurrent scheduler
+                # cannot start a duplicate worker.
+                self.video_workers[did] = worker
+                if did in self._video_pending:
+                    self._video_pending.remove(did)
+                item["status"] = "downloading"
+                self.store.update_video_status(did, "downloading")
+                active_by_queue[qname] = active + 1
+                workers_to_start.append((did, worker))
+
+        for did in fetch_sizes:
+            self._fetch_video_size(did)
+
+        for did, worker in workers_to_start:
+            # It may have been paused/cancelled between reservation and
+            # start. Never launch a worker that no longer owns the item.
             with self.video_lock:
-                for cand in list(self._video_pending):
-                    item = self.video_downloads.get(cand)
-                    if (
-                        item is None
-                        or item.get("status") != "downloading"
-                        or cand in self.video_workers
-                    ):
-                        # Stale entry (cancelled / paused / already running).
-                        self._video_pending.remove(cand)
-                        continue
-                    if self._video_slot_free(cand):
-                        self._video_pending.remove(cand)
-                        nxt = cand
-                        break
-            if nxt is None:
-                return
-            self._start_video_download(nxt)
-            # The new worker is registered synchronously; loop to re-check
-            # the slot counts.
+                item = self.video_downloads.get(did)
+                if (
+                    self.video_workers.get(did) is not worker
+                    or item is None
+                    or item.get("status") != "downloading"
+                ):
+                    if self.video_workers.get(did) is worker:
+                        self.video_workers.pop(did, None)
+                    continue
+            self.video_status.emit(did, "downloading")
+            try:
+                print(f"▶️ [START] Calling worker.start() for {did}")
+                worker.start()
+            except Exception as e:
+                with self.video_lock:
+                    if self.video_workers.get(did) is worker:
+                        self.video_workers.pop(did, None)
+                self._on_video_finished(did, False, f"Could not start: {e}", worker)
+
+        for did, success, message in error_finishes:
+            self.video_finished.emit(did, success, message)
+
+    def _start_next_pending_video(self):
+        """Compatibility entry point: fill free queue slots now."""
+        self._schedule_video_downloads()
 
     def _drain_size_pending(self):
         """Start waiting size/metadata fetches while there are free slots."""
         while True:
+            nxt = None
             with self.video_lock:
-                if not self._size_pending:
+                while self._size_pending:
+                    cand = self._size_pending.pop(0)
+                    item = self.video_downloads.get(cand)
+                    if (
+                        item is None
+                        or int(item.get("total_size", 0) or 0) > 0
+                        or item.get("size_checked")
+                        or cand in self._size_workers
+                    ):
+                        continue
+                    if len(self._size_workers) >= self.MAX_PARALLEL_SIZE_FETCHES:
+                        self._size_pending.insert(0, cand)
+                        return
+                    nxt = cand
+                    break
+                if nxt is None:
                     return
-                running = sum(1 for w in self._size_workers.values() if w.isRunning())
-                if running >= self.MAX_PARALLEL_SIZE_FETCHES:
-                    return
-                nxt = self._size_pending.pop(0)
             self._fetch_video_size(nxt)
 
     def _stop_all_video_downloads(self):

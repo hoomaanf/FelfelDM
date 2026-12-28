@@ -324,8 +324,10 @@ class UIBuilderMixin:
 
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
+        # Enable header-click sorting without applying a default sort:
+        # queue order (chronological insertion) must be the default view.
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.table.setSortingEnabled(True)
-        self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
 
         # Table + friendly empty-state message stacked on top of each other
         table_holder = QWidget()

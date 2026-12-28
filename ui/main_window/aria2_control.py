@@ -477,6 +477,7 @@ class Aria2ControlMixin:
         self.worker.size_failed.connect(self._on_size_failed)
 
         self.worker.video_progress.connect(self._on_video_progress)
+        self.worker.video_progress_details.connect(self._on_video_progress_details)
         self.worker.video_status.connect(self._on_video_status)
         self.worker.video_speed.connect(self._on_video_speed)
         self.worker.video_finished.connect(self._on_video_finished)

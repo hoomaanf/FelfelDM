@@ -363,7 +363,36 @@ class QueuesMixin:
                 info = source_queue.downloads_info.pop(gid)
                 target_queue.downloads_info[gid] = info
 
-            was_paused = self._all_downloads.get(gid, {}).get("status") == "paused"
+            data = self._all_downloads.get(gid, {})
+            is_video = data.get("download_type") == "video" or bool(
+                self.store.get_video_download(gid)
+            )
+            if is_video:
+                # The scheduler groups Video downloads by queue_id, so keep
+                # both runtime and persisted copies on the destination.
+                if data:
+                    data["queue_id"] = target_queue.name
+                self.store.update_video_download(
+                    gid, {"queue_id": target_queue.name}, flush=False
+                )
+                if getattr(self, "worker", None):
+                    with self.worker.video_lock:
+                        vitem = self.worker.video_downloads.get(gid)
+                        if vitem is not None:
+                            vitem["queue_id"] = target_queue.name
+                status = data.get("status", "")
+                if target_queue.paused:
+                    if status in ("downloading", "active", "waiting", "pending"):
+                        self._pause_video_download(gid)
+                else:
+                    if status not in ("completed", "complete"):
+                        if status == "paused":
+                            self._resume_video_download(gid)
+                        else:
+                            self._start_video_download(gid)
+                continue
+
+            was_paused = data.get("status") == "paused"
 
             if target_queue.paused:
                 if not was_paused:
@@ -378,7 +407,10 @@ class QueuesMixin:
         self._refresh_table()
         self._update_queue_buttons()
 
-        self._apply_queue_speed_limit(target_queue)
+        if target_queue.name != "__direct__":
+            self._apply_queue_speed_limit(target_queue)
+        if getattr(self, "worker", None):
+            self.worker._schedule_video_downloads()
 
     def _show_schedule_info(self, q: Queue) -> None:
         next_time = q.get_next_schedule_time()
@@ -546,7 +578,8 @@ class QueuesMixin:
                 dtype = self._all_downloads[gid].get("download_type", "normal")
 
                 if dtype == "video":
-                    video_gids.append(gid)
+                    if status not in ("completed", "complete"):
+                        video_gids.append(gid)
                     continue
 
                 if status in ["error", "stopped"]:
@@ -586,6 +619,8 @@ class QueuesMixin:
         for gid in video_gids:
             print(f"🎬 Starting Video download from queue start: {gid}")
             self._start_video_download(gid)
+        if video_gids and getattr(self, "worker", None):
+            self.worker._schedule_video_downloads()
 
         self.start_queue_btn.setEnabled(False)
         self.pause_queue_btn.setEnabled(False)

@@ -86,6 +86,9 @@ class ProgressDialogsMixin:
 
         real_status = self._all_downloads[gid].get("status", "")
         if real_status in ["active", "waiting", "downloading"]:
+            if self._all_downloads[gid].get("download_type") == "video":
+                self._pause_video_download(gid)
+                return
             self._worker_pause(gid)
             self.store.save()
             self._refresh_table()
